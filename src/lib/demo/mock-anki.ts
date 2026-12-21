@@ -428,6 +428,7 @@ const cardInfo = (cardId: number) => {
     deckName: n.deckName,
     modelName: n.modelName,
     fields: fieldsOf(n),
+    flags: n.flag,
     question: questionHtml(n),
     answer: answerHtml(n),
     ...demoSchedule(n),
@@ -448,7 +449,7 @@ const review = {
   // Notes graded this session, with their pre-grade state, so undo can restore
   // them. Grading marks a note "done" (dropping it from due counts), which is
   // how a finished deck disappears from the home page — just like the real app.
-  graded: [] as { noteId: number; prevState: DemoNote["state"] }[],
+  graded: [] as { noteId: number; prevState: DemoNote["state"]; rows: CardReview[] }[],
 };
 
 const buildQueue = (root: string) =>
@@ -619,7 +620,8 @@ async function handleAction(
       const out: Record<string, CardReview[]> = {};
       for (const cardId of ids) {
         const n = findNote(noteIdOfCard(cardId));
-        out[String(cardId)] = n ? demoReviews(n) : [];
+        const grade = review.graded.find((g) => g.noteId === n?.noteId);
+        out[String(cardId)] = grade?.rows ?? (n ? demoReviews(n) : []);
       }
       return out;
     }
@@ -649,6 +651,7 @@ async function handleAction(
     // --- Reviewer protocol ---------------------------------------------------
     case "guiDeckReview": {
       const name = params.name as string;
+      if (!deckId(name)) return false;
       // Re-entering the same deck mid-session preserves progress: the queue and
       // pointer already reflect every grade/suspend/undo done so far, so we just
       // clear the shown-answer flag. A different deck (session start, or the
@@ -663,13 +666,17 @@ async function handleAction(
       return true;
     }
 
+    case "guiReviewActive":
+      return guiCurrentCard() !== null;
+
     case "guiCurrentCard":
       return guiCurrentCard();
 
     case "guiStartCardTimer":
-      return true;
+      return guiCurrentCard() !== null;
 
     case "guiShowAnswer":
+      if (!guiCurrentCard()) return false;
       review.answerShown = true;
       return true;
 
@@ -678,10 +685,14 @@ async function handleAction(
       // finished deck drops off the home page. Record the prior state for undo.
       // We don't requeue "Fail" so a demo session always reaches completion.
       const graded = findNote(noteIdOfCard(review.queue[review.idx]));
-      if (graded) {
-        review.graded.push({ noteId: graded.noteId, prevState: graded.state });
-        graded.state = "done";
-      }
+      if (!graded || !review.answerShown) return false;
+      const rows = demoReviews(graded);
+      rows.push({
+        id: Date.now(), ease: params.ease as Ease, usn: -1, ivl: 1,
+        lastIvl: 0, factor: 2500, time: 1000, type: 0,
+      });
+      review.graded.push({ noteId: graded.noteId, prevState: graded.state, rows });
+      graded.state = "done";
       review.idx += 1;
       review.answerShown = false;
       return true;
@@ -698,6 +709,7 @@ async function handleAction(
       return true;
 
     case "reloadCollection":
+      review.deck = null;
       return null;
 
     case "suspend": {

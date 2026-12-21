@@ -21,3 +21,15 @@ export async function ensureAnkiRunning(): Promise<boolean> {
     return false;
   }
 }
+
+/** A browser or independently opened Anki may share the global undo stack. */
+export async function ownsReviewer(): Promise<boolean> {
+  if (import.meta.env.VITE_DEMO) return true;
+  if (!isTauri) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("owns_reviewer");
+  } catch {
+    return false;
+  }
+}

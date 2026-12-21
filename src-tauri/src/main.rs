@@ -50,6 +50,29 @@ async fn ensure_anki(state: tauri::State<'_, Arc<AnkiState>>) -> Result<bool, St
     Ok(ensure_anki_running(&state).await)
 }
 
+/// guiUndo acts on the whole Anki window. Only allow it for our live child
+/// when that same process is the sole AnkiConnect listener. A pidfile alone
+/// cannot establish this after a restart.
+#[tauri::command]
+async fn owns_reviewer(state: tauri::State<'_, Arc<AnkiState>>) -> Result<bool, String> {
+    let output = tokio::process::Command::new("/usr/sbin/lsof")
+        .args(["-nP", "-t", "-iTCP:8765", "-sTCP:LISTEN"])
+        .output()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    let mut guard = state.child.lock().map_err(|e| e.to_string())?;
+    let Some(child) = guard.as_mut() else {
+        return Ok(false);
+    };
+    Ok(
+        String::from_utf8_lossy(&output.stdout).trim() == child.id().to_string()
+            && matches!(child.try_wait(), Ok(None)),
+    )
+}
+
 /// Proxy a request to AnkiConnect, bypassing CORS restrictions.
 /// The frontend calls this via `invoke("anki_request", { body })`.
 #[tauri::command]
@@ -299,6 +322,7 @@ fn main() {
             wait_for_anki,
             ensure_anki,
             anki_request,
+            owns_reviewer,
             save_text_file,
             stop_anki_for_update,
             set_elevenlabs_api_key,

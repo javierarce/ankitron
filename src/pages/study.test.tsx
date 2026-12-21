@@ -6,14 +6,23 @@ import { SyncProvider } from "@/components/sync-provider";
 import { useSync } from "@/lib/sync-context";
 import { StudyRoute } from "./study";
 
-const { ankiFetch, syncCollection } = vi.hoisted(() => ({
+const { ankiFetch, syncCollection, collectionRevision } = vi.hoisted(() => ({
+  collectionRevision: vi.fn(),
   ankiFetch: vi.fn(),
   syncCollection: vi.fn(),
 }));
 vi.mock("@/lib/anki-fetch", () => ({
   ankiFetch, syncCollection,
+  collectionRevision,
   ankiMulti: async () => [],
   fetchAllDueCounts: async () => ({}),
+}));
+
+vi.mock("@/lib/anki-launch", () => ({ ownsReviewer: async () => true }));
+vi.mock("@/components/card-form", () => ({
+  CardForm: ({ onSaved }: { onSaved: (note: object) => void }) => (
+    <button onClick={() => onSaved({ noteId: 1 })}>Save edit</button>
+  ),
 }));
 
 function SyncCount() {
@@ -25,19 +34,43 @@ afterEach(() => {
   vi.resetAllMocks();
 });
 
-function openSession() {
-  let served = false;
+function openSession(failure?: string) {
+  let graded = false;
+  let undone = false;
+  let editing = false;
+  const first = { cardId: 7, note: 1, question: "Capital?", answer: "Paris", deckName: "D", fields: {}, flags: 0 };
+  const second = { ...first, cardId: 8, note: 2, question: "Next card" };
+  collectionRevision.mockImplementation(() => graded ? 1 : 0);
+  let revealed = false;
   ankiFetch.mockImplementation(async (action: string) => {
     switch (action) {
+      case "cardsInfo":
+        return editing ? [] : [first, second];
+      case "notesInfo":
+        editing = true;
+        return [{ noteId: 1, cards: [7] }];
+      case "guiUndo":
+        undone = true;
+        graded = false;
+        return true;
       case "guiCurrentCard":
-        if (served) return null;
-        served = true;
-        return { cardId: 7, question: "Capital?", answer: "Paris", deckName: "D", fields: {} };
+        if (editing || (graded && failure?.startsWith("undo")) ||
+            (undone && failure === "undo-mismatch")) return second;
+        if (graded) throw new Error("Gui review is not currently active.");
+        return revealed && failure === "changed" ? second : first;
+      case "guiReviewActive":
+        return !graded;
+      case "getReviewsOfCards":
+        return { 7: graded ? [{ id: 100, ease: 1 }] : [] };
       case "guiDeckReview":
       case "guiStartCardTimer":
+        return failure !== action;
       case "guiShowAnswer":
+        revealed = failure !== action;
+        return revealed;
       case "guiAnswerCard":
-        return true;
+        graded = failure !== action;
+        return graded;
       case "getDeckStats":
         return {};
       default:
@@ -75,4 +108,59 @@ it("requires a fresh grade key and offers one retry after a delayed sync failure
   await waitFor(() => expect(screen.getByTestId("sync-count").textContent).toBe("1"));
   expect(syncCollection).toHaveBeenCalledTimes(2);
   expect(screen.queryByText("Retry sync")).toBeNull();
+});
+
+it.each(["guiDeckReview", "guiStartCardTimer", "guiShowAnswer", "guiAnswerCard", "changed"])(
+  "stops without claiming completion when the reviewer fails (%s)", async (failure) => {
+    openSession(failure);
+    if (!["guiDeckReview", "guiStartCardTimer"].includes(failure)) {
+      await screen.findByText("Capital?");
+      fireEvent.keyDown(document.body, { key: " " });
+      if (failure !== "guiShowAnswer") {
+        await screen.findByText("Pass");
+        fireEvent.keyDown(document.body, { key: "1" });
+      }
+    }
+    expect(await screen.findByText("Reload queue")).toBeTruthy();
+    expect(screen.queryByText("Session complete!")).toBeNull();
+    expect(screen.queryByText("Pass")).toBeNull();
+    expect(syncCollection).not.toHaveBeenCalled();
+    const actions = ankiFetch.mock.calls.map(([action]) => action);
+    expect(actions.filter((action) => action === "guiAnswerCard"))
+      .toHaveLength(failure === "guiAnswerCard" ? 1 : 0);
+    if (failure === "guiDeckReview") expect(actions).not.toContain("getDeckStats");
+  },
+);
+
+it.each(["undo", "undo-mismatch"])("checks the restored card before revealing (%s)", async (mode) => {
+  openSession(mode);
+  await screen.findByText("Capital?");
+  fireEvent.keyDown(document.body, { key: " " });
+  await screen.findByText("Pass");
+  fireEvent.keyDown(document.body, { key: "1" });
+  await screen.findByText("Next card");
+  fireEvent.keyDown(document.body, { key: "z", metaKey: true });
+  fireEvent.keyDown(document.body, { key: "z", metaKey: true });
+  if (mode === "undo") {
+    expect(await screen.findByText("Pass")).toBeTruthy();
+    expect(screen.getByText("Capital?")).toBeTruthy();
+  } else {
+    expect(await screen.findByText(/didn’t restore the expected card/)).toBeTruthy();
+    expect(screen.queryByText("Pass")).toBeNull();
+  }
+  const actions = ankiFetch.mock.calls.map(([action]) => action);
+  expect(actions.filter((a) => a === "guiUndo")).toHaveLength(1);
+  expect(actions.filter((a) => a === "guiShowAnswer")).toHaveLength(mode === "undo" ? 2 : 1);
+});
+
+it("keeps the replacement card face down after editing a revealed note", async () => {
+  openSession();
+  await screen.findByText("Capital?");
+  fireEvent.keyDown(document.body, { key: " " });
+  await screen.findByText("Pass");
+  fireEvent.keyDown(document.body, { key: "e" });
+  fireEvent.click(await screen.findByText("Save edit"));
+  await screen.findByText("Next card");
+  expect(screen.queryByText("Pass")).toBeNull();
+  expect(ankiFetch.mock.calls.filter(([action]) => action === "guiShowAnswer")).toHaveLength(1);
 });

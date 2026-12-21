@@ -33,6 +33,22 @@ const STATS_MUTATING = new Set([
   "forgetCards",
 ]);
 
+// Undo is global. Count attempted writes from enqueue time, including failed
+// requests (an unanswered write may have landed) and writes inside multi.
+const COLLECTION_WRITES = new Set([
+  ...STATS_MUTATING, "sync", "reloadCollection", "setSpecificValueOfCard",
+  "addNote", "updateNote", "updateNoteFields", "addTags", "removeTags",
+  "createDeck", "saveDeckConfig", "setDeckConfigId", "createModel",
+  "updateModelTemplates", "storeMediaFile",
+]);
+let writeRevision = 0;
+let pendingWrites = 0;
+
+/** No stable revision exists during a write. */
+export function collectionRevision(): number | null {
+  return pendingWrites ? null : writeRevision;
+}
+
 // AnkiConnect accepts one socket per event-loop tick and defaults to a
 // backlog of five. Bursts (deck counts, flags, images) can otherwise reset
 // the next connection. Queue before sending, since retrying a write is unsafe.
@@ -44,6 +60,13 @@ export async function ankiFetch<T = unknown>(
   action: string,
   params?: Record<string, unknown>
 ): Promise<T> {
+  const write = COLLECTION_WRITES.has(action) ||
+    (action === "multi" && Array.isArray(params?.actions) &&
+      params.actions.some((item) => COLLECTION_WRITES.has(item.action)));
+  if (write) {
+    writeRevision++;
+    pendingWrites++;
+  }
   if (inFlight < MAX_IN_FLIGHT) {
     inFlight++;
   } else {
@@ -56,6 +79,7 @@ export async function ankiFetch<T = unknown>(
     if (STATS_MUTATING.has(action)) clearStatsCache();
     return result;
   } finally {
+    if (write) pendingWrites--;
     // Hand the slot directly to the oldest waiter, even on failure.
     const next = waiting.shift();
     if (next) next();

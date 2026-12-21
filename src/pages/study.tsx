@@ -26,12 +26,8 @@ import { fetchCardFlags, setNoteFlag } from "@/lib/flags";
 import { useToast } from "@/lib/toast-context";
 import { useSync } from "@/lib/sync-context";
 import { isScrollLocked } from "@/hooks/use-scroll-lock";
-import {
-  answerCard,
-  resolveNoteForCard,
-  showAnswer,
-  undoReview,
-} from "@/lib/review";
+import { requireCurrentCard, resolveNoteForCard, showAnswer } from "@/lib/review";
+import { gradeCard, undoGrade, UnconfirmedGradeError, type ReviewReceipt } from "@/lib/review-history";
 import {
   canUndo,
   createReviewSession,
@@ -92,6 +88,8 @@ function StudyPage() {
   const [answering, setAnswering] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  // Rebuilding the queue cannot repair an ambiguous session total.
+  const [canReload, setCanReload] = useState(true);
   const [completed, setCompleted] = useState(false);
   // A snapshot of every deck and its due counts, prefetched in the background
   // once the session is under way (see the effect below) so the completion
@@ -136,6 +134,7 @@ function StudyPage() {
   const { status: syncStatus, failure: syncFailure, syncAfterReview } = useSync();
   // Guards against overlapping reveal/answer transitions (e.g. mashing space).
   const transitioningRef = useRef(false);
+  const undoRef = useRef<ReviewReceipt | null>(null);
   // Whether the flag was changed during the current card's review, so grading
   // knows to re-assert it (set or cleared) over the reviewer's stale card copy.
   const flagTouchedRef = useRef(false);
@@ -202,7 +201,7 @@ function StudyPage() {
       setCompleted(true);
       setCard(null);
     } else {
-      setError("Lost the connection to Anki mid-session.");
+      setError("Anki couldn’t load the next review card.");
       setCard(null);
     }
   }, []);
@@ -246,56 +245,6 @@ function StudyPage() {
     startReview();
   }, [studyDecks, applyResult]);
 
-  const handleUndo = useCallback(async () => {
-    // Undo only steps back through this session's reviews (see canUndo): not
-    // once complete (no card to return to), and not before anything is reviewed
-    // — Anki's undo is global, so it would otherwise reach into another deck.
-    if (!canUndo({ completed, reviewed })) return;
-    const session = sessionRef.current;
-    if (!session || transitioningRef.current) return;
-    transitioningRef.current = true;
-    // Disable the grade controls for the duration of the transition, matching
-    // handleAnswer/handleSuspend, so the buttons don't sit visually enabled
-    // while the transitioningRef guard is quietly no-op'ing their clicks.
-    setAnswering(true);
-    try {
-      await undoReview();
-    } catch {
-      setAnswering(false);
-      transitioningRef.current = false;
-      return;
-    }
-    setAnswers((a) => a.slice(0, -1));
-    // Fade the current card out while the queue is rebuilt and the undone card
-    // is re-revealed, so the swap reads as a smooth transition rather than a snap.
-    setCardVisible(false);
-    await delay(FADE_MS);
-    // The undo reverts the collection, but the (hidden) reviewer defers its
-    // own refresh until focused — guiCurrentCard would keep returning the
-    // already-advanced card. Re-enter review to rebuild the queue; the
-    // collection is back in its pre-answer state, so the undone card is
-    // served again. (Undo steps back within the deck being reviewed; it doesn't
-    // cross back into an earlier deck of a multi-deck session.)
-    const result = await reenterAndLoad(session);
-    // The undone card comes back on its question side. Undoing a grade means the
-    // user wants to change the vote they just cast, so put the answer straight
-    // back up: flip Anki's offscreen reviewer to the answer side (grading only
-    // lands once the answer is shown) and reveal locally, so they can re-vote
-    // directly instead of revealing the card again first.
-    if (result.kind === "card") {
-      try {
-        await showAnswer();
-      } catch {
-        // Re-revealing in Anki is best-effort; reveal locally regardless.
-      }
-    }
-    await applyResult(result);
-    if (result.kind === "card") setIsRevealed(true);
-    setAnswering(false);
-    setCardVisible(true);
-    transitioningRef.current = false;
-  }, [completed, reviewed, applyResult]);
-
   // The current card's flag, or 0 if flagFor belongs to a card already
   // replaced. Derived so switching cards can't show a stale flag. The read
   // itself happens in applyResult, before the card is shown, so the bar is
@@ -307,6 +256,43 @@ function StudyPage() {
   // from the previous card while this one's state read is still in flight.
   const isNew = cardId != null && isNewFor?.id === cardId ? isNewFor.isNew : false;
 
+  const handleUndo = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session || !card || transitioningRef.current || !canUndo({ completed, reviewed })) return;
+    const receipt = undoRef.current;
+    if (!receipt) {
+      toast.error("The last grade is no longer available to undo.");
+      return;
+    }
+    // Consume the receipt before the first await. Repeating an uncertain
+    // global undo could reverse an unrelated collection change.
+    undoRef.current = null;
+    transitioningRef.current = true;
+    setAnswering(true);
+    try {
+      await undoGrade(receipt, card, flag);
+      const restored = await reenterAndLoad(session);
+      if (restored.kind !== "card" || restored.card.cardId !== receipt.card.cardId) {
+        setCanReload(false);
+        setError("Anki removed the grade but didn’t restore the expected card.");
+        return;
+      }
+      setAnswers((a) => a.slice(0, -1));
+      await applyResult(restored);
+      try {
+        await showAnswer(restored.card);
+        setIsRevealed(true);
+      } catch {
+        setError("The grade was undone, but Anki couldn’t reveal the restored card.");
+      }
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Couldn’t verify undo.");
+    } finally {
+      setAnswering(false);
+      transitioningRef.current = false;
+    }
+  }, [completed, reviewed, card, flag, applyResult, toast]);
+
   // Flag (or clear) the current card. Applied to the whole note's cards, like
   // suspension, so the deck list — which shows a note's flag from its first
   // card — stays in sync. Optimistic: the bar updates immediately and reverts
@@ -315,12 +301,15 @@ function StudyPage() {
   // down the review card the way a failed grade/suspend does.
   const handleSetFlag = useCallback(
     async (next: number) => {
-      if (!card) return;
+      if (!card || transitioningRef.current) return;
       const prev = flag;
       if (prev === next) return;
       // Mark that the flag was changed for this card, so the answer handler
       // knows to re-assert it against the offscreen reviewer's stale copy —
       // including a clear (0), which the > 0 re-assert below would otherwise miss.
+      undoRef.current = null;
+      transitioningRef.current = true;
+      setAnswering(true);
       flagTouchedRef.current = true;
       setFlagFor({ id: card.cardId, flag: next });
       try {
@@ -328,24 +317,32 @@ function StudyPage() {
         const cardIds = note?.cards?.length ? note.cards : [card.cardId];
         await setNoteFlag(cardIds, next);
       } catch {
+        flagTouchedRef.current = false;
         setFlagFor({ id: card.cardId, flag: prev });
         toast.error("Couldn't update the flag. Is Anki still running?");
+      } finally {
+        transitioningRef.current = false;
+        setAnswering(false);
       }
     },
     [card, flag, toast],
   );
 
   const handleEdit = useCallback(async () => {
-    if (!card) return;
+    if (!card || transitioningRef.current) return;
+    transitioningRef.current = true;
+    setAnswering(true);
     try {
       const note = await resolveNoteForCard(card.cardId);
-      if (note) {
-        setEditingNote(note);
-      }
+      if (note) setEditingNote(note);
+      else toast.error("Couldn’t find this note.");
     } catch {
-      // silently fail
+      toast.error("Couldn’t open this note.");
+    } finally {
+      transitioningRef.current = false;
+      setAnswering(false);
     }
-  }, [card]);
+  }, [card, toast]);
 
   const requestExit = useCallback(
     (to: string) => {
@@ -363,7 +360,7 @@ function StudyPage() {
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (e.defaultPrevented || e.isComposing || e.repeat || isScrollLocked() ||
+      if (loading || error || e.defaultPrevented || e.isComposing || e.repeat || isScrollLocked() ||
           transitioningRef.current || editingNote || showAddForm || pendingExit !== null) return;
       const tag = (e.target as HTMLElement)?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target as HTMLElement)?.isContentEditable) return;
@@ -395,7 +392,7 @@ function StudyPage() {
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [editingNote, showAddForm, pendingExit, deckName, requestExit, handleEdit, handleUndo, handleSetFlag, flag]);
+  }, [loading, error, editingNote, showAddForm, pendingExit, deckName, requestExit, handleEdit, handleUndo, handleSetFlag, flag]);
 
   // The provider owns the request even if the user leaves the summary.
   // Changes to its status must never start another attempt.
@@ -500,7 +497,7 @@ function StudyPage() {
   // is a deliberate click.
 
   async function handleReveal() {
-    if (transitioningRef.current) return;
+    if (!card || transitioningRef.current) return;
     transitioningRef.current = true;
     // Keep the grade controls disabled through the transition (like the answer
     // and suspend handlers) rather than leaving them visually enabled while the
@@ -510,14 +507,15 @@ function StudyPage() {
     setCardVisible(false);
     await delay(FADE_MS);
     try {
-      await showAnswer();
+      await showAnswer(card);
+      setIsRevealed(true);
     } catch {
-      // Showing the answer in Anki is best-effort; reveal locally regardless.
+      setError("Anki couldn’t reveal this card. Reload the queue to continue.");
+    } finally {
+      setAnswering(false);
+      setCardVisible(true);
+      transitioningRef.current = false;
     }
-    setIsRevealed(true);
-    setAnswering(false);
-    setCardVisible(true);
-    transitioningRef.current = false;
   }
 
   function handleEditClose() {
@@ -535,62 +533,47 @@ function StudyPage() {
       setEditingNote(null);
       return;
     }
-    // Something changed, so refresh to pick up the edit. Wrap the whole swap in
-    // a single fade so it reads as a smooth transition rather than a snap, and
-    // restore the answer side if it was showing before the edit.
     const session = sessionRef.current;
-    const wasRevealed = isRevealed;
-    const editedCardId = card?.cardId;
+    if (!session || !card || transitioningRef.current) return;
+    undoRef.current = null;
+    transitioningRef.current = true;
+    setAnswering(true);
     setCardVisible(false);
     setEditingNote(null);
     await delay(FADE_MS);
-
-    // Refresh the edited card *in place* rather than re-entering review, so
-    // an edit doesn't jump to the next card; null means the card left this
-    // deck (moved, or its note type changed) and we should advance instead —
-    // see refreshCurrentCard for the protocol details.
-    const refreshed =
-      session && editedCardId != null
-        ? await refreshCurrentCard(session, editedCardId)
-        : null;
-
-    if (refreshed) {
-      setCard(refreshed);
-      // Editing the note resets Anki's offscreen reviewer to the question side.
-      // If the answer was showing before the edit, put the reviewer back into
-      // its "answer" state so grading (guiAnswerCard, which only works once the
-      // answer is shown) still lands — otherwise the grade keys would silently
-      // do nothing.
-      if (wasRevealed) {
-        try {
-          await showAnswer();
-        } catch {
-          // Re-revealing in Anki is best-effort; reveal locally regardless.
-        }
+    try {
+      const refreshed = await refreshCurrentCard(session, card.cardId);
+      if (!refreshed) {
+        // A move or type change can replace the card. Leave its question up.
+        await applyResult(await reenterAndLoad(session));
+      } else {
+        if (isRevealed) await showAnswer(refreshed);
+        else await requireCurrentCard(refreshed);
+        setCard(refreshed);
       }
-      setIsRevealed(wasRevealed);
-    } else if (session) {
-      // The card left this deck (moved or its note type changed). Rebuild the
-      // queue and serve whatever's next.
-      await applyResult(await reenterAndLoad(session));
-      if (wasRevealed) {
-        try {
-          await showAnswer();
-        } catch {
-          // Re-revealing in Anki is best-effort; reveal locally regardless.
-        }
-        setIsRevealed(true);
-      }
+    } catch {
+      setError("Anki couldn’t restore this card after editing.");
+    } finally {
+      setCardVisible(true);
+      setAnswering(false);
+      transitioningRef.current = false;
     }
-    setCardVisible(true);
   }
 
-  async function handleAddSaved() {
-    setShowAddForm(false);
+  async function reloadQueue() {
     const session = sessionRef.current;
-    if (!session) return;
-    // Re-enter review so the freshly added card can join this session's queue.
-    await applyResult(await reenterAndLoad(session));
+    if (!session || transitioningRef.current) return;
+    undoRef.current = null;
+    transitioningRef.current = true;
+    setShowAddForm(false);
+    setError(null);
+    setLoading(true);
+    try {
+      await applyResult(await reenterAndLoad(session));
+    } finally {
+      setLoading(false);
+      transitioningRef.current = false;
+    }
   }
 
   async function handleSuspend() {
@@ -598,6 +581,7 @@ function StudyPage() {
     if (!card || !session || transitioningRef.current) return;
     transitioningRef.current = true;
     setAnswering(true);
+    undoRef.current = null;
     // Fade the card out, drop the note from the queue while hidden, then fade in.
     setCardVisible(false);
     await delay(FADE_MS);
@@ -617,12 +601,12 @@ function StudyPage() {
 
   async function handleAnswer(ease: Ease) {
     const session = sessionRef.current;
-    if (!session || transitioningRef.current) return;
+    if (!session || !card || !isRevealed || transitioningRef.current) return;
     // The card (and its flag) at the moment of grading, captured before the
     // queue advances so the flag re-assert below targets the right card.
     // `flagTouched` gates the re-assert: only a flag the user changed this card
     // can be clobbered, and we must re-assert a clear (0) as well as a set.
-    const answeredId = card?.cardId;
+    const answeredId = card.cardId;
     const answeredFlag = flag;
     const flagTouched = flagTouchedRef.current;
     transitioningRef.current = true;
@@ -631,28 +615,25 @@ function StudyPage() {
     setCardVisible(false);
     await delay(FADE_MS);
     try {
-      const success = await answerCard(ease);
-      if (success) {
-        // Log the graded answer — its length is the reviewed count, and the
-        // grade spread feeds the completion summary.
-        if (answeredId != null) {
-          setAnswers((a) => [...a, { cardId: answeredId, ease }]);
+      undoRef.current = null;
+      const receipt = await gradeCard(card, ease, answeredFlag);
+      setAnswers((a) => [...a, { cardId: answeredId, ease }]);
+      const next = await nextCard(session);
+      // The reviewer may have written its cached flag over a recent edit.
+      // Reasserting the flag is itself a write, so this grade cannot be undone.
+      if (flagTouched) {
+        try {
+          await setNoteFlag([answeredId], answeredFlag);
+        } catch {
+          toast.error("Couldn’t restore the card flag after grading.");
         }
-        await applyResult(await nextCard(session));
-        // Re-assert the graded card's flag — LAST, after the queue has advanced
-        // off it. Anki's offscreen reviewer caches the card it served and can
-        // re-save it (from that cached copy) as it grades and moves on, undoing
-        // a flag the user changed mid-review back to its served value. Writing it
-        // after the advance wins that race, so the change survives being studied.
-        // Gated on `flagTouched` (only a change made this card can be clobbered)
-        // and re-asserts whatever it now is — a color or a clear (0). Fire-and-
-        // forget: nothing downstream waits on it.
-        if (answeredId != null && flagTouched) {
-          void setNoteFlag([answeredId], answeredFlag).catch(() => {});
-        }
+      } else if (next.kind === "card") {
+        undoRef.current = receipt;
       }
-    } catch {
-      setError("Failed to record answer. Try again.");
+      await applyResult(next);
+    } catch (err) {
+      if (err instanceof UnconfirmedGradeError) setCanReload(false);
+      setError(err instanceof Error ? err.message : "Couldn’t verify this grade.");
     } finally {
       setAnswering(false);
       setCardVisible(true);
@@ -696,7 +677,15 @@ function StudyPage() {
     >
       {loading && <Spinner role="status" aria-label="Loading cards" />}
 
-      {error && <p className="text-red-500">{error}</p>}
+      {error && (
+        <div className="space-y-3 text-center">
+          <p role="alert" className="text-red-500">{error}</p>
+          {canReload && <button className="underline" onClick={reloadQueue}>Reload queue</button>}
+          <Link className="ml-4 underline" to={`/decks/${encodeURIComponent(deckName)}`}>
+            Back to deck
+          </Link>
+        </div>
+      )}
 
       {!loading && !error && completed && (
         <div className="text-center">
@@ -797,7 +786,7 @@ function StudyPage() {
         <CardForm
           deckName={deckName}
           onClose={() => setShowAddForm(false)}
-          onSaved={handleAddSaved}
+          onSaved={reloadQueue}
         />
       )}
 

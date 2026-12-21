@@ -15,7 +15,9 @@ import type { CardInfo, CurrentCard, Ease, Note } from "./types";
  * up added or undone ones.
  */
 export async function startDeckReview(deck: string): Promise<void> {
-  await ankiFetch("guiDeckReview", { name: deck });
+  if (await ankiFetch("guiDeckReview", { name: deck }) !== true) {
+    throw new Error("Anki could not start review for this deck.");
+  }
 }
 
 /**
@@ -23,23 +25,31 @@ export async function startDeckReview(deck: string): Promise<void> {
  * "current card" is collection-wide, so callers must check its deckName
  * against the deck they're studying before showing it.
  *
- * Real AnkiConnect answers guiCurrentCard with an ERROR — not null — once a
- * deck runs out and Anki lands on its congrats screen ("Gui review is not
- * currently active"). Matching on the message would be version-brittle, so
- * distinguish "no card" from "Anki is gone" with a cheap probe instead: if
- * Anki still answers deckNames, there's simply no current card; otherwise
- * rethrow the original failure so the session surfaces a connection error.
+ * AnkiConnect throws on the congratulations screen. A reachable Anki
+ * may also throw while rendering a card, so check the reviewer itself.
  */
 export async function fetchCurrentCard(): Promise<CurrentCard | null> {
+  let card: CurrentCard | null;
   try {
-    return await ankiFetch<CurrentCard | null>("guiCurrentCard");
-  } catch (err) {
-    try {
-      await ankiFetch("deckNames");
-    } catch {
-      throw err;
-    }
-    return null;
+    card = await ankiFetch<CurrentCard | null>("guiCurrentCard");
+  } catch (error) {
+    const active = await ankiFetch<boolean>("guiReviewActive").catch(() => undefined);
+    if (active === false) return null;
+    throw error;
+  }
+  if (card === null && await ankiFetch("guiReviewActive") === false) return null;
+  if (!card || !Number.isSafeInteger(card.cardId) || card.cardId <= 0 ||
+      !card.deckName || typeof card.question !== "string" || typeof card.answer !== "string") {
+    throw new Error("Anki returned an incomplete review card.");
+  }
+  return card;
+}
+
+/** The global reviewer may have advanced even within the same deck. */
+export async function requireCurrentCard(expected: CurrentCard): Promise<void> {
+  const active = await fetchCurrentCard();
+  if (active?.cardId !== expected.cardId || active.deckName !== expected.deckName) {
+    throw new Error("The card in Anki changed.");
   }
 }
 
@@ -49,8 +59,11 @@ export async function fetchCurrentCard(): Promise<CurrentCard | null> {
  * again after anything that resets the reviewer to the question side, like
  * editing the note.
  */
-export async function showAnswer(): Promise<void> {
-  await ankiFetch("guiShowAnswer");
+export async function showAnswer(card: CurrentCard): Promise<void> {
+  await requireCurrentCard(card);
+  if (await ankiFetch("guiShowAnswer") !== true) {
+    throw new Error("Anki could not reveal this card.");
+  }
 }
 
 /**
@@ -68,13 +81,15 @@ export async function answerCard(ease: Ease): Promise<boolean> {
  * this to serve the undone card again.
  */
 export async function undoReview(): Promise<void> {
-  await ankiFetch("guiUndo");
+  if (await ankiFetch("guiUndo") !== true) throw new Error("Anki refused undo.");
 }
 
 /** Restart the current card's answer timer, so time-to-answer is measured
  * from when the card was actually shown. */
 export async function startCardTimer(): Promise<void> {
-  await ankiFetch("guiStartCardTimer");
+  if (await ankiFetch("guiStartCardTimer") !== true) {
+    throw new Error("Anki could not start the card timer.");
+  }
 }
 
 /**
