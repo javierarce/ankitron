@@ -116,8 +116,20 @@ export async function moveNotesToDeck(
   await ankiFetch("reloadCollection").catch(() => {});
 }
 
+// Anki stores NFC text and reuses the spelling of an existing tag. Compare
+// tag membership independently of case, ordering and duplicates.
 function sameTags(a: string[], b: string[]) {
-  return JSON.stringify([...a].sort()) === JSON.stringify([...b].sort());
+  const canonical = (tags: string[]) => new Set(
+    tags.flatMap((tag) => tag.split(/\s+/)).filter(Boolean)
+      .map((tag) => tag.normalize().toLowerCase()),
+  );
+  const left = canonical(a);
+  const right = canonical(b);
+  return left.size === right.size && [...left].every((tag) => right.has(tag));
+}
+
+function matchesFields(note: Note, expected: [string, string][]) {
+  return expected.every(([key, value]) => note.fields[key]?.value.normalize() === value.normalize());
 }
 
 async function currentNote(id: number): Promise<Note> {
@@ -156,7 +168,7 @@ export async function saveNoteEdits(
   // Cloze edits can create cards. Use Anki's actual IDs and timestamp.
   const saved = await currentNote(original.noteId);
   if (saved.modelName !== original.modelName ||
-      changes.some(([key, value]) => saved.fields[key]?.value !== value) ||
+      !matchesFields(saved, changes) ||
       (tagsChanged && !sameTags(saved.tags, tags))) {
     throw new Error("Couldn’t verify all edits. Check this note in Anki.");
   }
@@ -181,7 +193,7 @@ export async function replaceNote(original: Note, replacement: NewNote): Promise
     const saved = await currentNote(id);
     if (saved.modelName !== replacement.modelName || !saved.cards?.length ||
         !sameTags(saved.tags, replacement.tags) ||
-        Object.entries(replacement.fields).some(([key, value]) => saved.fields[key]?.value !== value)) {
+        !matchesFields(saved, Object.entries(replacement.fields))) {
       throw new Error();
     }
     const decks = await ankiFetch<Record<string, number[]>>("getDecks", { cards: saved.cards });

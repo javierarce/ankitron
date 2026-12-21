@@ -38,3 +38,26 @@ it("scopes operator searches to the literal current deck and its descendants", a
   expect(await findDeckNoteIds("current", "tag:a or tag:b")).toEqual([7]);
   expect(send).toHaveBeenLastCalledWith("findNotes", { query: "(did:1 OR did:2) (tag:a or tag:b)" });
 });
+
+it("accepts NFC fields and canonical tag spelling after an edit", async () => {
+  const saved = { ...note, tags: ["French", "École"], fields: { ...note.fields, Front: { value: "café", order: 0 } } };
+  send.mockResolvedValueOnce([note]).mockResolvedValueOnce(null).mockResolvedValueOnce([saved]);
+  expect(await saveNoteEdits(note, { Front: "cafe\u0301" }, ["e\u0301cole", "french", "French"])).toEqual(saved);
+});
+
+it("verifies normalized replacement content before retiring the original", async () => {
+  const saved = { ...note, noteId: 2, cards: [20], modelName: "Cloze", tags: ["French"],
+    fields: { Text: { value: "{{c1::café}}", order: 0 } } };
+  send.mockResolvedValueOnce([note]).mockResolvedValueOnce(2).mockResolvedValueOnce([saved])
+    .mockResolvedValueOnce({ D: [20] }).mockResolvedValueOnce([note]).mockResolvedValueOnce(null);
+  expect(await replaceNote(note, {
+    deckName: "D", modelName: "Cloze", fields: { Text: "{{c1::cafe\u0301}}" }, tags: ["french"],
+  })).toEqual(saved);
+  expect(send).toHaveBeenLastCalledWith("deleteNotes", { notes: [1] });
+});
+
+it("still rejects a different accent or field case", async () => {
+  const saved = { ...note, fields: { ...note.fields, Front: { value: "Cafe", order: 0 } } };
+  send.mockResolvedValueOnce([note]).mockResolvedValueOnce(null).mockResolvedValueOnce([saved]);
+  await expect(saveNoteEdits(note, { Front: "café" }, note.tags)).rejects.toThrow(/verify/);
+});

@@ -18,6 +18,8 @@ function reviewer() {
     record: true,
     undo: true,
     error: false,
+    stalled: null as Promise<void> | null,
+    failAfterUndo: false,
   };
   vi.stubGlobal("fetch", async (_url: string, init: RequestInit) => {
     const { action } = JSON.parse(String(init.body));
@@ -25,7 +27,11 @@ function reviewer() {
     let result: unknown = true;
     if (action === "guiCurrentCard") result = state.current;
     if (action === "cardsInfo") result = [state.saved];
-    if (action === "getReviewsOfCards") result = { 7: state.rows };
+    if (action === "getReviewsOfCards") {
+      if (state.failAfterUndo && calls.includes("guiUndo")) throw new Error("offline");
+      if (calls.includes("guiAnswerCard") && state.stalled) await state.stalled;
+      result = { 7: state.rows };
+    }
     if (action === "guiAnswerCard") {
       if (state.record) state.rows.push({ id: 200, ease: 3 });
       if (state.drop) throw new Error("response lost");
@@ -124,4 +130,27 @@ it("reports a foreign card still served after the single queue rebuild", async (
   state.current = { ...card, deckName: "Different" };
   expect(await nextCard(createReviewSession(["D"]))).toMatchObject({ kind: "error" });
   expect(calls.filter((a) => a === "guiCurrentCard")).toHaveLength(2);
+});
+
+it("bounds verification of a lost grade even while the history read is stuck", async () => {
+  vi.useFakeTimers();
+  const { calls, state } = reviewer();
+  const gate = Promise.withResolvers<void>();
+  state.drop = true;
+  state.stalled = gate.promise;
+  const check = expect(gradeCard(card, 3)).rejects.toThrow(/verify whether/);
+  await vi.advanceTimersByTimeAsync(4_000);
+  await check;
+  gate.resolve();
+  await vi.runAllTimersAsync();
+  expect(calls.filter((action) => action === "getReviewsOfCards")).toHaveLength(2);
+  expect(calls.filter((action) => action === "guiAnswerCard")).toHaveLength(1);
+});
+
+it("stops polling when the first history read after undo fails", async () => {
+  const { calls, state } = reviewer();
+  const receipt = await gradeCard(card, 3);
+  state.failAfterUndo = true;
+  await expect(undoGrade(receipt!, card)).rejects.toThrow(/confirm removal/);
+  expect(calls.slice(calls.indexOf("guiUndo"))).toEqual(["guiUndo", "getReviewsOfCards"]);
 });

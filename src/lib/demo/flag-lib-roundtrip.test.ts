@@ -5,6 +5,7 @@ import { setNoteFlag, fetchCardFlags } from "@/lib/flags";
 describe("app-level flag write/read through the mock", () => {
   afterEach(() => {
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   });
 
   it("persists flags set via setNoteFlag and reads them via fetchCardFlags", async () => {
@@ -29,6 +30,17 @@ describe("app-level flag write/read through the mock", () => {
     expect(cids.map((c) => flags.get(c) ?? 0)).toEqual(
       cids.map((_, i) => i + 1),
     );
+
+    const setItem = vi.fn();
+    vi.stubGlobal("sessionStorage", { setItem });
+    await setNoteFlag(cids, 5);
+    await fetchCardFlags(cids);
+    // One snapshot for the whole write batch and none for the read batch.
+    expect(setItem).toHaveBeenCalledOnce();
+    const snapshot = JSON.parse(setItem.mock.calls[0][1]);
+    for (const id of noteIds.slice(0, cids.length)) {
+      expect(snapshot.notes.find((n: { noteId: number }) => n.noteId === id)?.flag).toBe(5);
+    }
 
     // Clearing writes 0 and drops the flag back out of the search.
     await setNoteFlag([cids[0]], 0);

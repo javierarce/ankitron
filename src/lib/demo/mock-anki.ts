@@ -505,6 +505,12 @@ const MUTATING = new Set([
   "storeMediaFile",
 ]);
 
+function changesDemoState(action: string, params?: Record<string, unknown>): boolean {
+  if (MUTATING.has(action)) return true;
+  return action === "multi" && Array.isArray(params?.actions) &&
+    params.actions.some((item) => item && changesDemoState(item.action, item.params));
+}
+
 let preset: Record<string, unknown> = { id: 1, name: "Default" };
 
 export async function mockAnki(
@@ -513,7 +519,7 @@ export async function mockAnki(
 ): Promise<unknown> {
   await wait(action.startsWith("gui") ? 40 : 90);
   const result = await handleAction(action, params);
-  if (MUTATING.has(action)) persistDemoState();
+  if (changesDemoState(action, params)) persistDemoState();
   return result;
 }
 

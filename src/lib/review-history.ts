@@ -28,12 +28,28 @@ async function latest(cardId: number) {
   return last;
 }
 
-// Reviewer writes can finish asynchronously. Only repeat the history read.
+// Reviewer writes can finish asynchronously. Poll only while successful
+// reads still show the old row. Share one deadline across all attempts so
+// a stalled read cannot multiply the transport timeout or trigger a retry.
 async function waitForChange(cardId: number, previous: number) {
-  for (const delay of [0, 60, 120, 240, 480, 600]) {
-    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
-    const row = await latest(cardId).catch(() => null);
-    if (row && row.id !== previous) return row;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), 4_000);
+  });
+  try {
+    for (const delay of [0, 60, 120, 240, 480, 600]) {
+      if (delay) {
+        const ready = new Promise<boolean>((resolve) => setTimeout(() => resolve(true), delay));
+        if (!await Promise.race([ready, deadline])) return null;
+      }
+      const row = await Promise.race([latest(cardId), deadline]);
+      if (!row || row.id !== previous) return row;
+    }
+  } catch {
+    // The caller distinguishes a lost acknowledgement from a verified write.
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
   return null;
 }
