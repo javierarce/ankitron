@@ -216,34 +216,82 @@ export function prepareCardHtml(html: string): string {
   return changed ? tpl.innerHTML : html;
 }
 
-/** filename → object-URL promise; kept for the app's lifetime (card media is
- * small and decks repeat files heavily). */
-const urlCache = new Map<string, Promise<string | null>>();
+// Cache blobs, not URLs. Each view or player owns its own URL until abort,
+// so eviction never invalidates an image or interrupts playback.
+const MAX_MEDIA_BYTES = 32 * 1024 * 1024;
+const blobs = new Map<string, Blob>();
+let bytesCached = 0;
+interface MediaRead {
+  promise: Promise<Blob | null>;
+  controller: AbortController;
+  consumers: number;
+}
+const pendingReads = new Map<string, MediaRead>();
 
-/** Fetch a collection-media file from Anki and expose it as an object URL.
- * Works for any media type (audio, images); the blob MIME is derived from the
- * filename extension. */
-export async function getMediaUrl(filename: string): Promise<string | null> {
-  let pending = urlCache.get(filename);
-  if (!pending) {
-    pending = (async () => {
-      try {
-        const data = await ankiFetch<string | false>("retrieveMediaFile", {
-          filename,
-        });
-        if (!data) return null;
-        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
-        return URL.createObjectURL(new Blob([bytes], { type: mimeFor(filename) }));
-      } catch {
-        return null;
-      }
-    })();
-    urlCache.set(filename, pending);
+function remember(filename: string, blob: Blob) {
+  if (blob.size > MAX_MEDIA_BYTES) return;
+  blobs.set(filename, blob);
+  bytesCached += blob.size;
+  for (const [name, oldest] of blobs) {
+    if (bytesCached <= MAX_MEDIA_BYTES && blobs.size <= 256) break;
+    blobs.delete(name);
+    bytesCached -= oldest.size;
   }
-  const url = await pending;
-  // Don't cache misses — the file may appear after an edit, or Anki may have
-  // been unreachable.
-  if (url === null) urlCache.delete(filename);
+}
+
+export function clearMediaCache() {
+  blobs.clear();
+  bytesCached = 0;
+  pendingReads.clear();
+  existsCache.clear();
+}
+
+async function mediaBlob(filename: string, signal: AbortSignal): Promise<Blob | null> {
+  const cached = blobs.get(filename);
+  if (cached) {
+    blobs.delete(filename);
+    blobs.set(filename, cached);
+    return cached;
+  }
+  let read = pendingReads.get(filename);
+  if (!read) {
+    const controller = new AbortController();
+    const promise = ankiFetch<string | false>("retrieveMediaFile", { filename },
+      { signal: controller.signal }).then((data) => {
+        if (!data || controller.signal.aborted) return null;
+        const bytes = Uint8Array.from(atob(data), (c) => c.charCodeAt(0));
+        const blob = new Blob([bytes], { type: mimeFor(filename) });
+        if (pendingReads.get(filename)?.controller === controller) remember(filename, blob);
+        return blob;
+      }).catch(() => null).finally(() => {
+        if (pendingReads.get(filename)?.controller === controller) pendingReads.delete(filename);
+      });
+    read = { controller, promise, consumers: 0 };
+    pendingReads.set(filename, read);
+  }
+  const shared = read;
+  shared.consumers++;
+  const release = () => {
+    if (--shared.consumers === 0) {
+      if (pendingReads.get(filename) === shared) pendingReads.delete(filename);
+      shared.controller.abort();
+    }
+  };
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    return await shared.promise;
+  } finally {
+    signal.removeEventListener("abort", release);
+    if (!signal.aborted) release();
+  }
+}
+
+export async function getMediaUrl(filename: string, signal: AbortSignal): Promise<string | null> {
+  if (signal.aborted) return null;
+  const blob = await mediaBlob(filename, signal);
+  if (!blob || signal.aborted) return null;
+  const url = URL.createObjectURL(blob);
+  signal.addEventListener("abort", () => URL.revokeObjectURL(url), { once: true });
   return url;
 }
 
@@ -282,12 +330,14 @@ export async function mediaFileExists(
       }
     })();
     existsCache.set(filename, pending);
+    if (existsCache.size > 512) existsCache.delete(existsCache.keys().next().value!);
   }
   const result = await pending;
-  if (result !== true) existsCache.delete(filename);
+  if (result !== true && existsCache.get(filename) === pending) existsCache.delete(filename);
   return result;
 }
 
+let playback: AbortController | null = null;
 let currentAudio: HTMLAudioElement | null = null;
 // Incremented on every stop/new playback so an in-flight sequence can tell
 // it has been superseded.
@@ -318,6 +368,8 @@ export function onPlayingFileChange(
 
 export function stopAudio(): void {
   playToken++;
+  playback?.abort();
+  playback = null;
   if (currentAudio) {
     currentAudio.pause();
     currentAudio = null;
@@ -330,12 +382,15 @@ export async function playAudio(files: string[]): Promise<void> {
   stopAudio();
   const token = playToken;
   for (const file of files) {
-    const url = await getMediaUrl(file);
+    const controller = new AbortController();
+    playback = controller;
+    const url = await getMediaUrl(file, controller.signal);
     if (token !== playToken) return;
     if (!url) continue;
     await new Promise<void>((resolve) => {
       const audio = new Audio(url);
       currentAudio = audio;
+      controller.signal.addEventListener("abort", () => resolve(), { once: true });
       audio.onended = () => resolve();
       audio.onpause = () => resolve();
       audio.onerror = () => resolve();
@@ -344,7 +399,10 @@ export async function playAudio(files: string[]): Promise<void> {
       // user gesture — treat the file as done rather than stalling the queue.
       audio.play().catch(() => resolve());
     });
+    controller.abort();
     if (token !== playToken) return;
+    currentAudio = null;
+    playback = null;
   }
   // Sequence finished on its own (a stop/supersede would have cleared it).
   if (token === playToken) setCurrentFile(null);
@@ -452,7 +510,13 @@ export async function storeAudioBytes(
     data,
     deleteExisting: false,
   });
-  return typeof stored === "string" && stored ? stored : filename;
+  if (typeof stored !== "string" || !stored) throw new Error("Anki did not confirm the stored filename.");
+  existsCache.delete(stored);
+  const old = blobs.get(stored);
+  if (old) bytesCached -= old.size;
+  blobs.delete(stored);
+  pendingReads.delete(stored);
+  return stored;
 }
 
 /**

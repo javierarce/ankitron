@@ -31,10 +31,12 @@ const MediaImage = Image.extend({
       if (alt) dom.alt = alt;
       if (title) dom.title = title;
       const filename = src ? mediaFilenameFromSrc(src) : null;
+      const controller = new AbortController();
       if (filename) {
         dom.style.opacity = "0";
         dom.style.transition = "opacity 200ms ease";
-        getMediaUrl(filename).then((url) => {
+        getMediaUrl(filename, controller.signal).then((url) => {
+          if (controller.signal.aborted) return;
           if (url) {
             dom.onload = () => {
               dom.style.opacity = "1";
@@ -57,7 +59,7 @@ const MediaImage = Image.extend({
       // `.ProseMirror-selectednode` class lets us scope the selection ring to
       // the focused editor in CSS (see globals.css), so opening the form
       // doesn't outline every editor's initially-selected image at once.
-      return { dom };
+      return { dom, destroy: () => controller.abort() };
     };
   },
 });

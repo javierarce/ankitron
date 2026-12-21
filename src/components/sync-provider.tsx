@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
+import { clearMediaCache } from "@/lib/audio";
 import { syncCollection } from "@/lib/anki-fetch";
 import { Spinner } from "@/components/spinner";
 import { ensureAnkiRunning } from "@/lib/anki-launch";
@@ -115,6 +116,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
         // otherwise the request goes nowhere for the same reason as last time.
         if (restartAnki) await ensureAnkiRunning();
         await syncCollection();
+        clearMediaCache();
       } catch (e) {
         // Sync failure is non-fatal — the app keeps working on local data. The
         // indicator surfaces the failure so it isn't silently swallowed;

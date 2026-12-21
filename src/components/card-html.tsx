@@ -23,31 +23,32 @@ export function HtmlContent({
     if (!el) return;
     // Only rewrite innerHTML when the html actually changes (avoids clobbering
     // selection); image resolution runs every invocation so StrictMode's
-    // double-mount can't leave images stuck transparent. `cancelled` guards
+    // double-mount can't leave images stuck transparent. The abort signal guards
     // against the html changing before a fetch resolves.
     if (renderedHtml.current !== html) {
       renderedHtml.current = html;
       el.innerHTML = prepareCardHtml(html);
     }
-    let cancelled = false;
-    el.querySelectorAll<HTMLImageElement>(`img[${MEDIA_ATTR}]`).forEach((img) => {
-      const filename = img.getAttribute(MEDIA_ATTR) ?? "";
-      getMediaUrl(filename).then((url) => {
-        if (cancelled) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    const images = Array.from(el.querySelectorAll<HTMLImageElement>(`img[${MEDIA_ATTR}]`)).values();
+    async function resolveImages() {
+      for (const img of images) {
+        const url = await getMediaUrl(img.getAttribute(MEDIA_ATTR) ?? "", signal);
+        if (signal.aborted) return;
+        const reveal = () => { img.style.opacity = "1"; };
         if (url) {
-          img.onload = () => {
-            img.style.opacity = "1";
-          };
+          img.onload = img.onerror = reveal;
           img.src = url;
         } else {
-          // Missing/unreachable: reveal anyway so any alt text shows.
-          img.style.opacity = "1";
+          reveal();
         }
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
+      }
+    }
+    // Pull two at a time, leaving the rest unscheduled when the card changes.
+    void resolveImages();
+    void resolveImages();
+    return () => controller.abort();
   }, [html]);
   // A card <a href> in the webview would navigate the whole app away and leave
   // it stranded. Intercept clicks on links and hand the URL to the OS browser

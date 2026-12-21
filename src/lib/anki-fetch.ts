@@ -53,12 +53,52 @@ export function collectionRevision(): number | null {
 // backlog of five. Bursts (deck counts, flags, images) can otherwise reset
 // the next connection. Queue before sending, since retrying a write is unsafe.
 const MAX_IN_FLIGHT = 3;
+const MAX_WAITING = 256;
 let inFlight = 0;
-const waiting: Array<() => void> = [];
+let backgroundActive = 0;
+const foreground: Array<() => void> = [];
+const background: Array<() => void> = [];
+
+// Reserve one slot for navigation/review even during a flood of media reads.
+// Only reads can be cancelled. A dispatched write may already have landed.
+function acquire(lowPriority: boolean, signal?: AbortSignal): void | Promise<void> {
+  signal?.throwIfAborted();
+  const reserve = () => {
+    inFlight++;
+    if (lowPriority) backgroundActive++;
+  };
+  if (inFlight < MAX_IN_FLIGHT && (!lowPriority || backgroundActive < MAX_IN_FLIGHT - 1)) {
+    return reserve();
+  }
+  const queue = lowPriority ? background : foreground;
+  if (queue.length >= MAX_WAITING) throw new Error("Anki is busy. Please try again.");
+  return new Promise<void>((resolve, reject) => {
+    const start = () => {
+      signal?.removeEventListener("abort", cancel);
+      reserve();
+      resolve();
+    };
+    function cancel() {
+      queue.splice(queue.indexOf(start), 1);
+      reject(signal?.reason);
+    }
+    queue.push(start);
+    signal?.addEventListener("abort", cancel, { once: true });
+  });
+}
+
+function release(lowPriority: boolean) {
+  inFlight--;
+  if (lowPriority) backgroundActive--;
+  const next = foreground.shift() ??
+    (backgroundActive < MAX_IN_FLIGHT - 1 ? background.shift() : undefined);
+  next?.();
+}
 
 export async function ankiFetch<T = unknown>(
   action: string,
-  params?: Record<string, unknown>
+  params?: Record<string, unknown>,
+  options?: { background?: boolean; signal?: AbortSignal },
 ): Promise<T> {
   const write = COLLECTION_WRITES.has(action) ||
     (action === "multi" && Array.isArray(params?.actions) &&
@@ -67,23 +107,22 @@ export async function ankiFetch<T = unknown>(
     writeRevision++;
     pendingWrites++;
   }
-  if (inFlight < MAX_IN_FLIGHT) {
-    inFlight++;
-  } else {
-    await new Promise<void>((resolve) => waiting.push(resolve));
-  }
-
+  const lowPriority = !write && (options?.background ??
+    (action === "retrieveMediaFile" || action === "getMediaFilesNames"));
+  const signal = write ? undefined : options?.signal;
+  let acquired = false;
   try {
+    const waiting = acquire(lowPriority, signal);
+    if (waiting) await waiting;
+    acquired = true;
+    signal?.throwIfAborted();
     const result = await ankiTransport<T>(action, params);
     // Only successful mutations invalidate the Stats cache.
     if (STATS_MUTATING.has(action)) clearStatsCache();
     return result;
   } finally {
     if (write) pendingWrites--;
-    // Hand the slot directly to the oldest waiter, even on failure.
-    const next = waiting.shift();
-    if (next) next();
-    else inFlight--;
+    if (acquired) release(lowPriority);
   }
 }
 
@@ -114,12 +153,15 @@ async function ankiTransport<T>(
   }
 
   // Browser dev: use the Vite proxy at /api/anki
+  const slow = ["sync", "importPackage", "exportPackage"].includes(action);
   const response = await fetch("/api/anki", {
+    signal: AbortSignal.timeout(slow ? 180_000 : 30_000),
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 
+  if (!response.ok) throw new Error(`AnkiConnect returned HTTP ${response.status}.`);
   const data: AnkiResponse<T> = await response.json();
 
   if (data.error) {
@@ -251,7 +293,7 @@ export async function fetchAllNoteCounts(
     for (const deck of decks) {
       signal?.throwIfAborted();
       try {
-        counts[deck] = await fetchNoteCount(deck);
+        counts[deck] = await fetchNoteCount(deck, { background: true, signal });
       } catch {
         // Leave just this deck unknown. A failed read cannot establish zero.
       }
@@ -262,8 +304,8 @@ export async function fetchAllNoteCounts(
 }
 
 /** Reject unavailable counts so callers can distinguish an empty deck. */
-export async function fetchNoteCount(deckName: string): Promise<number> {
-  const ids = await ankiFetch<number[]>("findNotes", { query: deckQuery(deckName) });
+export async function fetchNoteCount(deckName: string, options?: { background: boolean; signal?: AbortSignal }): Promise<number> {
+  const ids = await ankiFetch<number[]>("findNotes", { query: deckQuery(deckName) }, options);
   if (!Array.isArray(ids)) throw new Error("Could not count notes.");
   return ids.length;
 }

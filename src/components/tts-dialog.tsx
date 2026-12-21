@@ -147,6 +147,7 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
     setError(null);
     try {
       const base64 = await generateSpeech(text, voiceId, modelId);
+      if (!panelRef.current) return;
       setAudio({ base64, url: base64ToObjectUrl(base64) });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not generate audio.");

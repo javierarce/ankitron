@@ -4,41 +4,21 @@
 mod anki;
 mod elevenlabs;
 
-use anki::{ensure_anki_running, is_anki_installed, is_ankiconnect_up, stop_spawned_anki, AnkiState};
+use anki::{ensure_anki_running, is_anki_installed, stop_spawned_anki, AnkiState};
 use elevenlabs::{elevenlabs_tts, elevenlabs_voices, set_elevenlabs_api_key};
 use std::sync::Arc;
 
-/// Wait until AnkiConnect is responding (called by the frontend on startup).
-/// Polls the HTTP endpoint directly — no dependency on background task state.
-///
-/// Returns a reason string so the frontend can show the right guidance instead
-/// of one generic error:
-///   "connected" — AnkiConnect answered on port 8765.
-///   "no-anki"   — the Anki app isn't installed, so there's nothing to wait for.
-///   "no-addon"  — Anki is installed (and being launched) but the port never
-///                 opened, so the AnkiConnect add-on is almost certainly missing.
+/// Startup and reconnect use the same serialized launcher and readiness probe.
 #[tauri::command]
-async fn wait_for_anki() -> Result<String, String> {
-    if is_ankiconnect_up().await {
-        return Ok("connected".into());
+async fn wait_for_anki(state: tauri::State<'_, Arc<AnkiState>>) -> Result<String, String> {
+    Ok(if ensure_anki_running(state.inner()).await {
+        "connected"
+    } else if !is_anki_installed() {
+        "no-anki"
+    } else {
+        "no-addon"
     }
-    // No Anki executable means the background launcher can never bring the port
-    // up — skip the wait and tell the user to install Anki right away.
-    if !is_anki_installed() {
-        return Ok("no-anki".into());
-    }
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    loop {
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if is_ankiconnect_up().await {
-            return Ok("connected".into());
-        }
-        if tokio::time::Instant::now() >= deadline {
-            // Anki is present but nothing ever answered on 8765: the AnkiConnect
-            // add-on isn't installed (or is disabled/misconfigured).
-            return Ok("no-addon".into());
-        }
-    }
+    .into())
 }
 
 /// (Re)launch Anki in the background if it isn't reachable, then wait for it.
@@ -63,26 +43,28 @@ async fn owns_reviewer(state: tauri::State<'_, Arc<AnkiState>>) -> Result<bool, 
     if !output.status.success() {
         return Ok(false);
     }
-    let mut guard = state.child.lock().map_err(|e| e.to_string())?;
-    let Some(child) = guard.as_mut() else {
-        return Ok(false);
-    };
-    Ok(
-        String::from_utf8_lossy(&output.stdout).trim() == child.id().to_string()
-            && matches!(child.try_wait(), Ok(None)),
-    )
+    Ok(state.owns_listener(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Proxy a request to AnkiConnect, bypassing CORS restrictions.
 /// The frontend calls this via `invoke("anki_request", { body })`.
 #[tauri::command]
-async fn anki_request(body: serde_json::Value) -> Result<serde_json::Value, String> {
-    let client = reqwest::Client::new();
-    let resp = client
+async fn anki_request(
+    state: tauri::State<'_, Arc<AnkiState>>,
+    body: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let _request = state.request()?;
+    let timeout = match body["action"].as_str() {
+        Some("sync" | "importPackage" | "exportPackage") => 180,
+        _ => 30,
+    };
+    let resp = anki::client()
         .post("http://127.0.0.1:8765")
+        .timeout(std::time::Duration::from_secs(timeout))
         .json(&body)
         .send()
         .await
+        .and_then(reqwest::Response::error_for_status)
         .map_err(|e| format!("AnkiConnect request failed: {}", e))?;
 
     resp.json()
@@ -99,35 +81,9 @@ async fn anki_request(body: serde_json::Value) -> Result<serde_json::Value, Stri
 #[tauri::command]
 async fn stop_anki_for_update(state: tauri::State<'_, Arc<AnkiState>>) -> Result<(), String> {
     let state = state.inner().clone();
-    let we_spawned = state
-        .anki_pid
-        .lock()
-        .map(|g| g.is_some())
-        .unwrap_or(false);
-
-    // stop_spawned_anki is blocking (SIGTERM, std::thread::sleep while waiting
-    // for the process to exit, then SIGKILL, plus synchronous `kill`/`ps`
-    // subprocesses). Run it on the blocking pool so it can't stall other Tauri
-    // commands on the async runtime while the update dialog waits on us.
-    let kill_state = state.clone();
-    tokio::task::spawn_blocking(move || stop_spawned_anki(&kill_state))
+    tokio::task::spawn_blocking(move || stop_spawned_anki(&state))
         .await
-        .map_err(|e| format!("Anki shutdown task failed: {}", e))?;
-
-    // graceful_kill above already waits for the process to actually exit, so
-    // :8765 is normally clear by now; this is a short belt-and-suspenders wait
-    // for the port to release before the relaunched app spawns its own Anki.
-    if we_spawned {
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-        while is_ankiconnect_up().await {
-            if tokio::time::Instant::now() >= deadline {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        }
-    }
-
-    Ok(())
+        .map_err(|e| format!("Anki shutdown task failed: {}", e))
 }
 
 /// Write text to an absolute path the user chose via the native save dialog.
@@ -225,8 +181,13 @@ fn bug_mailto(app_version: &str) -> String {
 }
 
 fn main() {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--anki-watchdog")) {
+        if let Err(error) = anki::watchdog() {
+            eprintln!("Anki watchdog: {error}");
+        }
+        return;
+    }
     let anki_state = Arc::new(AnkiState::default());
-    let startup_state = anki_state.clone();
     let cleanup_state = anki_state.clone();
     let exit_state = anki_state.clone();
 
@@ -280,13 +241,6 @@ fn main() {
                 }
                 app.set_menu(menu)?;
             }
-
-            // Spawn Anki in background during startup
-            tauri::async_runtime::spawn(async move {
-                if !ensure_anki_running(&startup_state).await {
-                    eprintln!("Warning: Could not start Anki. Make sure Anki is installed.");
-                }
-            });
 
             Ok(())
         })
@@ -415,7 +369,11 @@ mod tests {
         for url in [bug_mailto("1.1.0"), feedback_mailto("1.1.0")] {
             let (_, _, body) = parts(&url);
             assert!(body.contains("\r\n"), "no CRLF in {}", url);
-            assert!(!body.replace("\r\n", "").contains('\n'), "bare LF in {}", url);
+            assert!(
+                !body.replace("\r\n", "").contains('\n'),
+                "bare LF in {}",
+                url
+            );
         }
     }
 

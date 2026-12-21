@@ -432,3 +432,41 @@ describe("fetchAllNoteCounts", () => {
     expect(counts["Spanish::Verbs"]).toBeUndefined();
   });
 });
+
+describe("request scheduling", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reserves foreground capacity and drops queued reads when a card disappears", async () => {
+    const gate = Promise.withResolvers<void>();
+    const actions: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const { action } = JSON.parse(init.body);
+      actions.push(action);
+      if (action === "retrieveMediaFile") await gate.promise;
+      return Response.json({ result: true, error: null });
+    }));
+    const controller = new AbortController();
+    const media = Promise.allSettled(Array.from({ length: 60 }, (_, i) =>
+      ankiFetch("retrieveMediaFile", { filename: String(i) }, { signal: controller.signal }),
+    ));
+    const navigation = ankiFetch("deckNames");
+    const dispatched = actions.slice();
+    controller.abort();
+    gate.resolve();
+    await navigation;
+    const results = await media;
+    expect(dispatched).toEqual(["retrieveMediaFile", "retrieveMediaFile", "deckNames"]);
+    expect(actions).toEqual(dispatched);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(58);
+  });
+
+  it("uses a deadline and never replays failed writes", async () => {
+    const send = vi.fn(async (_url, init) => {
+      expect(init.signal).toBeDefined();
+      return new Response("unavailable", { status: 503 });
+    });
+    vi.stubGlobal("fetch", send);
+    await expect(ankiFetch("updateNote")).rejects.toThrow("HTTP 503");
+    expect(send).toHaveBeenCalledOnce();
+  });
+});
