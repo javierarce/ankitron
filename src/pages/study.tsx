@@ -310,16 +310,19 @@ function StudyPage() {
       undoRef.current = null;
       transitioningRef.current = true;
       setAnswering(true);
-      flagTouchedRef.current = true;
+      const wasTouched = flagTouchedRef.current;
       setFlagFor({ id: card.cardId, flag: next });
       try {
         const note = await resolveNoteForCard(card.cardId);
         const cardIds = note?.cards?.length ? note.cards : [card.cardId];
         await setNoteFlag(cardIds, next);
+        flagTouchedRef.current = true;
       } catch {
-        flagTouchedRef.current = false;
-        setFlagFor({ id: card.cardId, flag: prev });
-        toast.error("Couldn't update the flag. Is Anki still running?");
+        const actual = await fetchCardFlags([card.cardId]).catch(() => null);
+        const restored = actual ? actual.get(card.cardId) ?? 0 : prev;
+        flagTouchedRef.current = wasTouched || restored !== prev;
+        setFlagFor({ id: card.cardId, flag: restored });
+        toast.error("Couldn’t confirm the flag change on every card.");
       } finally {
         transitioningRef.current = false;
         setAnswering(false);

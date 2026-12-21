@@ -3,13 +3,13 @@
 // its failure toast. View state that other features read (the deck map, the
 // selection) stays with the caller, patched through callbacks.
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import type { Note } from "@/lib/types";
 import {
   forgetCards,
   setSuspended as setCardsSuspended,
 } from "@/lib/cards";
-import { setNoteFlag } from "@/lib/flags";
+import { fetchCardFlags, setNoteFlag } from "@/lib/flags";
 import { deleteNotes, moveNotesToDeck } from "@/lib/notes";
 import { failureMessage } from "@/lib/failure-message";
 import { useToast } from "@/lib/toast-context";
@@ -49,12 +49,15 @@ export function useBulkActions({
   const [suspended, setSuspended] = useState<Set<number>>(
     () => new Set(suspendedCardIds ?? []),
   );
-  // Flags kept locally so a change updates the row in place. Seeded from the
-  // prop on mount and maintained by the optimistic writes below — mirroring how
-  // `suspended` above is owned here rather than driven by the prop each render.
   const [flags, setFlags] = useState<Record<number, number>>(
     () => noteFlags ?? {},
   );
+  const [seed, setSeed] = useState({ noteFlags, suspendedCardIds });
+  if (seed.noteFlags !== noteFlags || seed.suspendedCardIds !== suspendedCardIds) {
+    setSeed({ noteFlags, suspendedCardIds });
+    if (seed.noteFlags !== noteFlags) setFlags(noteFlags ?? {});
+    if (seed.suspendedCardIds !== suspendedCardIds) setSuspended(new Set(suspendedCardIds));
+  }
   const [deletingNote, setDeletingNote] = useState<Note | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
@@ -75,29 +78,43 @@ export function useBulkActions({
     [flags],
   );
 
-  // Set (or clear, with 0) a note's flag — applied to all its cards, like
-  // suspension, so a multi-card note flags as a unit. Optimistic: the row
-  // updates at once and reverts on failure.
-  const handleSetFlag = useCallback(
-    async (note: Note, flag: number) => {
-      const cardIds = note.cards ?? [];
-      if (cardIds.length === 0) return;
-      const prev = flags[note.noteId] ?? 0;
-      if (prev === flag) return;
-      setFlags((m) => ({ ...m, [note.noteId]: flag }));
+  const flagging = useRef(false);
+  const writeFlags = useCallback(async (targets: Note[], flag: number) => {
+    const cards = targets.flatMap((note) => note.cards ?? []);
+    if (!cards.length) return;
+    if (flagging.current) {
+      toast.error("Wait for the previous flag change to finish.");
+      return;
+    }
+    flagging.current = true;
+    function patch(value: (note: Note) => number) {
+      setFlags((prev) => {
+        const next = { ...prev };
+        for (const note of targets) next[note.noteId] = value(note);
+        return next;
+      });
+    }
+    patch(() => flag);
+    try {
+      await setNoteFlag(cards, flag);
+      patch(() => flag);
+    } catch (err) {
       try {
-        await setNoteFlag(cardIds, flag);
-      } catch (err) {
-        setFlags((m) => ({ ...m, [note.noteId]: prev }));
-        toast.error(
-          failureMessage(
-            err,
-            "Couldn't update the flag. Is Anki still running?",
-          ),
-        );
+        const actual = await fetchCardFlags(cards);
+        patch((note) => note.cards?.map((id) => actual.get(id)).find(Boolean) ?? 0);
+        toast.error(failureMessage(err, "Some flags couldn't be saved."));
+      } catch {
+        patch((note) => flags[note.noteId] ?? 0);
+        toast.error("Couldn’t verify which flags changed. Refresh before continuing.");
       }
-    },
-    [flags, toast],
+    } finally {
+      flagging.current = false;
+    }
+  }, [flags, toast]);
+
+  const handleSetFlag = useCallback(
+    (note: Note, flag: number) => writeFlags([note], flag),
+    [writeFlags],
   );
 
   const handleToggleSuspend = useCallback(
@@ -173,39 +190,12 @@ export function useBulkActions({
     [notes, suspended, onSuspendChange, toast],
   );
 
-  // Set (or clear, with 0) a flag on the given notes' cards at once.
-  // Optimistic, with a whole-set revert on failure. Shared by the toolbar's
-  // bulk button and the card list's Cmd+0–7 shortcut, so it takes explicit note
-  // ids rather than reading the selection.
   const flagNotes = useCallback(
     (noteIds: number[], flag: number) => {
-      const idSet = new Set(noteIds);
-      const targetNotes = notes.filter((n) => idSet.has(n.noteId));
-      const cardIds = targetNotes.flatMap((n) => n.cards ?? []);
-      if (cardIds.length === 0) return;
-      const prev = new Map(
-        targetNotes.map((n) => [n.noteId, flags[n.noteId] ?? 0]),
-      );
-      setFlags((m) => {
-        const next = { ...m };
-        for (const n of targetNotes) next[n.noteId] = flag;
-        return next;
-      });
-      setNoteFlag(cardIds, flag).catch((err) => {
-        setFlags((m) => {
-          const next = { ...m };
-          for (const [id, f] of prev) next[id] = f;
-          return next;
-        });
-        toast.error(
-          failureMessage(
-            err,
-            "Couldn't flag the notes. Is Anki still running?",
-          ),
-        );
-      });
+      const ids = new Set(noteIds);
+      return writeFlags(notes.filter((n) => ids.has(n.noteId)), flag);
     },
-    [notes, flags, toast],
+    [notes, writeFlags],
   );
 
   // The selection toolbar's "Flag" button acts on the current selection.

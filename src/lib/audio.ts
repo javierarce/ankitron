@@ -435,18 +435,28 @@ export async function getDeckAudioFlag(
   }
 }
 
-export async function setDeckAudioFlag(
+// Decks may share a preset. Serialize the entire read/modify/write even
+// across decks, since the ID isn't known until after the first read.
+let presetWrite = Promise.resolve();
+
+export function setDeckAudioFlag(
   deckName: string,
   key: "autoplay" | "replayq",
   value: boolean
 ): Promise<void> {
-  // saveDeckConfig replaces the whole config object, so round-trip it rather
-  // than sending a patch.
-  const config = await ankiFetch<Record<string, unknown>>("getDeckConfig", {
-    deck: deckName,
+  const write = presetWrite.then(async () => {
+    const load = () => ankiFetch<Record<string, unknown>>("getDeckConfig", { deck: deckName });
+    const config = await load();
+    if (!config?.id) throw new Error("Missing deck preset.");
+    const saved = await ankiFetch("saveDeckConfig", { config: { ...config, [key]: value } });
+    if (saved !== true) throw new Error("Anki rejected the preset change.");
+    const verified = await load();
+    if (verified?.id !== config.id || (verified[key] !== false) !== value) {
+      throw new Error("The audio preset changed while saving.");
+    }
   });
-  config[key] = value;
-  await ankiFetch("saveDeckConfig", { config });
+  presetWrite = write.catch(() => {});
+  return write;
 }
 
 /**

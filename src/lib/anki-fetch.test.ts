@@ -470,3 +470,20 @@ describe("request scheduling", () => {
     expect(send).toHaveBeenCalledOnce();
   });
 });
+
+it("rejects nested flag failures and stops before dispatching another batch", async () => {
+  const { setNoteFlag } = await import("./flags");
+  const send = vi.fn(async () => Response.json({
+    result: Array.from({ length: 25 }, (_, i) => ({
+      result: i === 1 ? [[false, "Card was not found"]] : [true], error: null,
+    })), error: null,
+  }));
+  vi.stubGlobal("fetch", send);
+  try {
+    await expect(setNoteFlag(Array.from({ length: 60 }, (_, i) => i), 1))
+      .rejects.toThrow("Card was not found");
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

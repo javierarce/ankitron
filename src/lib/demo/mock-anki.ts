@@ -500,6 +500,8 @@ const MUTATING = new Set([
   "storeMediaFile",
 ]);
 
+let preset: Record<string, unknown> = { id: 1, name: "Default" };
+
 export async function mockAnki(
   action: string,
   params: Record<string, unknown> = {},
@@ -759,7 +761,7 @@ async function handleAction(
       keys.forEach((key, i) => {
         if (n && key === "flags") n.flag = Number(newValues[i]) || 0;
       });
-      return keys.map(() => true);
+      return n ? [true] : [[false, "Card was not found"]];
     }
 
     case "sync":
@@ -851,7 +853,7 @@ async function handleAction(
       ensureDeck(params.deck as string);
       return deckId(params.deck as string) || 999;
     case "getDeckConfig":
-      return { id: 1, name: "Default" };
+      return { ...preset };
 
     // --- Secondary flows (settings, media, model templates). The demo doesn't
     // showcase these, but stubbing them keeps the app from ever hitting the
@@ -859,8 +861,10 @@ async function handleAction(
     // action the app can call is accounted for here on purpose. ---
     case "createModel":
     case "updateModelTemplates":
-    case "saveDeckConfig":
       return null;
+    case "saveDeckConfig":
+      preset = { ...params.config as Record<string, unknown> };
+      return true;
     case "setDeckConfigId":
       return true;
 

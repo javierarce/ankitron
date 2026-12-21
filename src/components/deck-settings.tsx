@@ -21,7 +21,7 @@ export function DeckSettings({ deckName }: DeckSettingsProps) {
   return (
     <>
       <DeckPreferences deckName={deckName} />
-      <AudioOptions deckName={deckName} />
+      <AudioOptions key={deckName} deckName={deckName} />
     </>
   );
 }
@@ -138,14 +138,12 @@ function DeckPreferences({ deckName }: DeckSettingsProps) {
  * the user can't see or act on from here.
  */
 function AudioOptions({ deckName }: DeckSettingsProps) {
-  const [sharedWith, setSharedWith] = useState(0);
+  const [sharedWith, setSharedWith] = useState<number | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     countDecksSharingOptions(deckName).then((count) => {
-      // Null (Anki unreachable) and 1 (the deck's own preset) both mean nothing
-      // to warn about.
-      if (!cancelled) setSharedWith(count === null ? 0 : count - 1);
+      if (!cancelled) setSharedWith(count === null ? -1 : count - 1);
     });
     return () => {
       cancelled = true;
@@ -157,17 +155,20 @@ function AudioOptions({ deckName }: DeckSettingsProps) {
       <p className="mb-3 text-sm font-medium">Audio</p>
       <div className="space-y-2">
         <AudioToggle
+          ready={sharedWith !== null}
           deckName={deckName}
           flag="autoplay"
           label="Play card audio automatically during study"
         />
         <AudioToggle
+          ready={sharedWith !== null}
           deckName={deckName}
           flag="replayq"
           label="Play the question's audio again with the answer"
         />
       </div>
-      {sharedWith > 0 && (
+      {sharedWith === -1 && <p className="mt-3 text-xs">This preset may affect other decks.</p>}
+      {sharedWith !== null && sharedWith > 0 && (
         <p className="mt-3 text-xs text-foreground/50">
           Changing these also affects {sharedWith} other{" "}
           {sharedWith === 1 ? "deck" : "decks"}.
@@ -178,11 +179,13 @@ function AudioOptions({ deckName }: DeckSettingsProps) {
 }
 
 function AudioToggle({
+  ready,
   deckName,
   flag,
   label,
 }: {
   deckName: string;
+  ready: boolean;
   flag: "autoplay" | "replayq";
   label: string;
 }) {
@@ -201,14 +204,21 @@ function AudioToggle({
 
   useEffect(load, [load]);
 
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState(false);
   async function toggle() {
-    if (value === null) return;
+    if (value === null || saving || !ready) return;
+    setSaving(true);
+    setFailed(false);
     const next = !value;
     setValue(next);
     try {
       await setDeckAudioFlag(deckName, flag, next);
     } catch {
-      setValue(!next);
+      setValue(await getDeckAudioFlag(deckName, flag));
+      setFailed(true);
+    } finally {
+      setSaving(false);
     }
   }
 
@@ -217,11 +227,12 @@ function AudioToggle({
       <input
         type="checkbox"
         checked={value ?? false}
-        disabled={value === null}
+        disabled={value === null || saving || !ready}
         onChange={toggle}
         className="accent-foreground"
       />
       {label}
+      {failed && <span role="alert">Couldn’t verify this change.</span>}
     </label>
   );
 }
