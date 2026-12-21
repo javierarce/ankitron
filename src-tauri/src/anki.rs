@@ -1,17 +1,15 @@
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
 const ANKICONNECT_URL: &str = "http://127.0.0.1:8765";
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::sync::Condvar;
-
 #[derive(Default)]
 struct Lifecycle {
     owned: Option<OwnedAnki>,
-    stopping: bool,
+    shutdown: Option<Shutdown>,
     active: usize,
 }
 
@@ -37,7 +35,7 @@ impl Drop for Request<'_> {
 impl AnkiState {
     pub fn request(&self) -> Result<Request<'_>, String> {
         let mut state = self.lifecycle.lock().unwrap();
-        if state.stopping {
+        if state.shutdown.is_some() {
             return Err("Anki is shutting down".into());
         }
         state.active += 1;
@@ -46,7 +44,7 @@ impl AnkiState {
 
     pub fn owns_listener(&self, listener: &str) -> bool {
         let mut state = self.lifecycle.lock().unwrap();
-        !state.stopping
+        state.shutdown.is_none()
             && state.owned.as_mut().is_some_and(|owned| {
                 listener.trim() == owned.pid.to_string()
                     && matches!(owned.watchdog.try_wait(), Ok(None))
@@ -54,10 +52,10 @@ impl AnkiState {
     }
 }
 
-impl Drop for AnkiState {
-    fn drop(&mut self) {
-        stop_spawned_anki(self);
-    }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shutdown {
+    Exit,
+    Update,
 }
 
 // The watchdog is Anki's actual parent. Closing its stdin (including when
@@ -259,21 +257,55 @@ fn resolve_on_path(name: &str) -> Option<String> {
     None
 }
 
-pub fn stop_spawned_anki(state: &AnkiState) {
+// Called only on a blocking worker. Normal exit and update share the same
+// shutdown gate. A failed relaunch can reopen it only for an update.
+pub fn stop_spawned_anki(state: &AnkiState, reason: Shutdown) -> Result<(), String> {
     let mut life = state.lifecycle.lock().unwrap();
-    life.stopping = true;
-    while life.active > 0 {
-        life = state.drained.wait(life).unwrap();
+    if life.shutdown == Some(Shutdown::Exit) {
+        return Ok(());
+    }
+    life.shutdown = Some(reason);
+    if life.owned.is_none() {
+        return Ok(()); // A borrowed Anki will keep serving its own requests.
+    }
+
+    let (mut life, timeout) = state
+        .drained
+        .wait_timeout_while(life, Duration::from_secs(5), |life| life.active > 0)
+        .unwrap();
+    if timeout.timed_out() && life.shutdown == Some(Shutdown::Update) {
+        life.shutdown = None;
+        return Err("Anki is still busy. Restart Ankitron after it finishes.".into());
     }
     if let Some(mut owned) = life.owned.take() {
-        // wait() closes stdin, triggering the same cleanup as parent death.
-        let _ = owned.watchdog.wait();
+        // EOF asks the supervisor to terminate and reap its actual child.
+        // Never block the event loop or wait indefinitely for the supervisor.
+        drop(owned.watchdog.stdin.take());
+        for _ in 0..55 {
+            if matches!(owned.watchdog.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        // Keep ownership if a slow watchdog is still running. A retry must
+        // never launch a second instance over it.
+        life.owned = Some(owned);
+        return Err("Anki is still shutting down. Restart Ankitron manually.".into());
     }
+    Ok(())
+}
+
+pub fn resume_after_update(state: &AnkiState) -> bool {
+    let mut life = state.lifecycle.lock().unwrap();
+    if life.shutdown == Some(Shutdown::Update) {
+        life.shutdown = None;
+    }
+    life.shutdown.is_none()
 }
 
 impl Lifecycle {
     fn ensure_child(&mut self, start: impl FnOnce() -> std::io::Result<OwnedAnki>) {
-        if self.stopping {
+        if self.shutdown.is_some() {
             return;
         }
         if let Some(owned) = &mut self.owned {
@@ -287,7 +319,7 @@ impl Lifecycle {
 
 pub async fn ensure_anki_running(state: &std::sync::Arc<AnkiState>) -> bool {
     let _launch = state.launch.lock().await;
-    if state.lifecycle.lock().unwrap().stopping {
+    if state.lifecycle.lock().unwrap().shutdown.is_some() {
         return false;
     }
     if is_ankiconnect_up().await {
@@ -313,7 +345,7 @@ pub async fn ensure_anki_running(state: &std::sync::Arc<AnkiState>) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(500)).await;
-        if state.lifecycle.lock().unwrap().stopping {
+        if state.lifecycle.lock().unwrap().shutdown.is_some() {
             return false;
         }
         if is_ankiconnect_up().await {
@@ -363,7 +395,7 @@ mod tests {
             .ensure_child(|| panic!("duplicate launch"));
         assert!(!state.owns_listener("123\n456"));
         assert!(state.owns_listener("123"));
-        stop_spawned_anki(&state);
+        stop_spawned_anki(&state, Shutdown::Exit).unwrap();
         state
             .lifecycle
             .lock()
@@ -374,12 +406,27 @@ mod tests {
     }
 
     #[test]
+    fn borrowed_anki_skips_drain_and_failed_update_can_recover() {
+        let state = AnkiState::default();
+        let _still_active = state.request().unwrap();
+        stop_spawned_anki(&state, Shutdown::Update).unwrap();
+        assert!(state.request().is_err());
+        assert!(resume_after_update(&state));
+        assert!(state.request().is_ok());
+        stop_spawned_anki(&state, Shutdown::Exit).unwrap();
+        assert!(!resume_after_update(&state));
+        assert!(state.request().is_err());
+    }
+
+    #[test]
     fn shutdown_waits_for_active_requests() {
         let state = AnkiState::default();
+        let watchdog = Command::new("cat").stdin(Stdio::piped()).spawn().unwrap();
+        state.lifecycle.lock().unwrap().owned = Some(OwnedAnki { watchdog, pid: 123 });
         let request = state.request().unwrap();
         std::thread::scope(|scope| {
-            let stop = scope.spawn(|| stop_spawned_anki(&state));
-            while !state.lifecycle.lock().unwrap().stopping {
+            let stop = scope.spawn(|| stop_spawned_anki(&state, Shutdown::Exit).unwrap());
+            while state.lifecycle.lock().unwrap().shutdown.is_none() {
                 std::thread::yield_now();
             }
             assert!(!stop.is_finished());

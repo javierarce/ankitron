@@ -4,7 +4,7 @@
 mod anki;
 mod elevenlabs;
 
-use anki::{ensure_anki_running, is_anki_installed, stop_spawned_anki, AnkiState};
+use anki::{ensure_anki_running, is_anki_installed, stop_spawned_anki, AnkiState, Shutdown};
 use elevenlabs::{elevenlabs_tts, elevenlabs_voices, set_elevenlabs_api_key};
 use std::sync::Arc;
 
@@ -81,9 +81,14 @@ async fn anki_request(
 #[tauri::command]
 async fn stop_anki_for_update(state: tauri::State<'_, Arc<AnkiState>>) -> Result<(), String> {
     let state = state.inner().clone();
-    tokio::task::spawn_blocking(move || stop_spawned_anki(&state))
+    tokio::task::spawn_blocking(move || stop_spawned_anki(&state, Shutdown::Update))
         .await
-        .map_err(|e| format!("Anki shutdown task failed: {}", e))
+        .map_err(|e| format!("Anki shutdown task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn resume_anki_after_update(state: tauri::State<'_, Arc<AnkiState>>) -> Result<bool, String> {
+    Ok(anki::resume_after_update(&state) && ensure_anki_running(state.inner()).await)
 }
 
 /// Write text to an absolute path the user chose via the native save dialog.
@@ -138,7 +143,7 @@ fn os_description() -> String {
                 None => format!("macOS Version {}", version),
             };
         }
-        return "macOS".into();
+        "macOS".into()
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -188,7 +193,7 @@ fn main() {
         return;
     }
     let anki_state = Arc::new(AnkiState::default());
-    let cleanup_state = anki_state.clone();
+    let mut exiting = false;
     let exit_state = anki_state.clone();
 
     tauri::Builder::default()
@@ -267,11 +272,6 @@ fn main() {
                 _ => {}
             }
         })
-        .on_window_event(move |_window, event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                stop_spawned_anki(&cleanup_state);
-            }
-        })
         .invoke_handler(tauri::generate_handler![
             wait_for_anki,
             ensure_anki,
@@ -279,20 +279,33 @@ fn main() {
             owns_reviewer,
             save_text_file,
             stop_anki_for_update,
+            resume_anki_after_update,
             set_elevenlabs_api_key,
             elevenlabs_tts,
             elevenlabs_voices
         ])
         .build(tauri::generate_context!())
         .expect("error while running Ankitron")
-        // Also clean up on app exit (e.g. Cmd+Q / Quit), not just when the
-        // window is destroyed — otherwise a quit path that skips the window
-        // event would leave the headless Anki orphaned, holding the collection
-        // lock so the user can't reopen the desktop Anki. Idempotent with the
-        // window handler above.
-        .run(move |_app_handle, event| {
-            if let tauri::RunEvent::Exit = event {
-                stop_spawned_anki(&exit_state);
+        // A user quit (including last-window close) can arrive more than
+        // once. Prevent it until cleanup finishes off the UI thread, then
+        // allow the programmatic exit. Updater restarts already drained.
+        .run(move |app, event| {
+            if let tauri::RunEvent::ExitRequested {
+                code: None, api, ..
+            } = event
+            {
+                api.prevent_exit();
+                if !exiting {
+                    exiting = true;
+                    let app = app.clone();
+                    let state = exit_state.clone();
+                    tauri::async_runtime::spawn_blocking(move || {
+                        if let Err(error) = stop_spawned_anki(&state, Shutdown::Exit) {
+                            eprintln!("{error}");
+                        }
+                        app.exit(0);
+                    });
+                }
             }
         });
 }
