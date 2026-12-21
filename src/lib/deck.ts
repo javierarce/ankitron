@@ -401,16 +401,22 @@ export async function renameDeck(
     throw new Error("Decks changed during the move. Check both decks.");
   }
   const remaining = await deckTotals(sources, ankiFetch);
-  for (const name of sources) {
-    const id = live[name];
-    if (remaining[id]?.total_in_deck === 0) continue;
+  const sourceIds = sources.map((name) => live[name]);
+  for (const id of sourceIds) {
     // The scheduler drops the built-in deck as soon as its last card moves.
-    // A missing row alone never authorizes deletion.
-    if (id === 1 && remaining[id] === undefined) {
-      const cards = await ankiFetch<number[]>("findCards", { query: "did:1" });
-      if (Array.isArray(cards) && cards.length === 0) continue;
+    if (id === 1 && remaining[id] === undefined) continue;
+    if (remaining[id]?.total_in_deck !== 0) {
+      throw new Error("Couldn't verify that the original decks are empty. Check both decks.");
     }
-    throw new Error("Couldn't verify that the original decks are empty. Check both decks.");
+  }
+  // A filtered card still belongs to its home deck for deletion, even when
+  // the scheduler reports zero. Check all original IDs immediately before
+  // deletion, including any cards that arrived since the initial inventory.
+  for (const query of deckIdQueries(sourceIds)) {
+    const cards = await ankiFetch<number[]>("findCards", { query });
+    if (!Array.isArray(cards) || cards.length !== 0) {
+      throw new Error("Couldn't verify that the original decks are empty. Check both decks.");
+    }
   }
   await ankiFetch("deleteDecks", {
     decks: sources,
@@ -418,6 +424,13 @@ export async function renameDeck(
   });
 
   return plan;
+}
+
+/** Bound search depth when inspecting large subtrees by their verified IDs. */
+export function* deckIdQueries(ids: number[]) {
+  for (let i = 0; i < ids.length; i += 100) {
+    yield ids.slice(i, i + 100).map((id) => `did:${id}`).join(" OR ");
+  }
 }
 
 function deckTotals(decks: string[], ankiFetch: AnkiFetch) {

@@ -261,9 +261,9 @@ describe("renameDeck", () => {
             decks.add(params!.deck as string);
             return [...decks].indexOf(params!.deck as string) + 1;
           case "findCards": {
-            const id = Number((params!.query as string).slice(4));
-            const name = [...decks][id - 1];
-            return [...cardDeck].filter(([, d]) => d === name).map(([cid]) => cid);
+            const names = (params!.query as string).split(" OR ")
+              .map((term) => [...decks][Number(term.slice(4)) - 1]);
+            return [...cardDeck].filter(([, d]) => names.includes(d)).map(([cid]) => cid);
           }
           case "getDecks": {
             const groups: Record<string, number[]> = {};
@@ -331,7 +331,24 @@ describe("renameDeck", () => {
     await renameDeck("Star*", "New", fetch);
     expect([...state.cardDeck.values()]).toEqual(["New", 'New::Q" "q', "Starling"]);
     expect(calls.filter((c) => c.action === "findCards").map((c) => c.params?.query))
-      .toEqual(["did:1", "did:2"]);
+      .toEqual(["did:1", "did:2", "did:1 OR did:2"]);
+  });
+
+  it("keeps a subtree when a new filtered card is missing from scheduler totals", async () => {
+    const fake = fakeAnki({
+      decks: ["Default", "Home", "Home::Child"],
+      cardsByDeck: { Home: [10] },
+    });
+    let moved = false;
+    const fetch: typeof fake.fetch = async <T,>(action: string, params?: Record<string, unknown>) => {
+      if (action === "changeDeck") moved = true;
+      if (moved && action === "findCards" && params?.query === "did:2 OR did:3") {
+        return [99] as T;
+      }
+      return fake.fetch<T>(action, params);
+    };
+    await expect(renameDeck("Home", "New", fetch)).rejects.toThrow(/empty/);
+    expect(fake.calls.some((c) => c.action === "deleteDecks")).toBe(false);
   });
 
   it.each(["stray card", "wrong destination", "new child"])(

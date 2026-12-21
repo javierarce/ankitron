@@ -5,7 +5,7 @@
 // real transport and is what pages and components import.
 
 import { ankiFetch } from "./anki-fetch";
-import { isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
+import { deckIdQueries, isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
 import type { DeckStats } from "./types";
 
 /** Every deck name in the collection (full "::" paths), in Anki's order. */
@@ -35,8 +35,7 @@ export async function inspectDeckDeletion(name: string) {
   // did: is exact, so explicitly include every descendant. Bound query
   // depth on large trees and count notes with cards in several decks once.
   const ids = new Set<number>();
-  for (let i = 0; i < decks.length; i += 100) {
-    const query = decks.slice(i, i + 100).map(([, id]) => `did:${id}`).join(" OR ");
+  for (const query of deckIdQueries(decks.map(([, id]) => id))) {
     const batch = await ankiFetch<number[]>("findNotes", { query });
     if (!Array.isArray(batch) || !batch.every((id) => Number.isSafeInteger(id) && id > 0)) {
       throw new Error("Could not verify the deck contents.");

@@ -28,19 +28,18 @@ import type { Note, DueCounts } from "@/lib/types";
 // Fetch everything the page renders for a deck, in one place so the initial
 // (spinner-backed) load and the silent post-edit refresh stay in sync.
 async function fetchDeckData(deckName: string) {
-  const [noteIds, allDeckNames] = await Promise.all([
+  const [ids, names] = await Promise.allSettled([
     findDeckNoteIds(deckName),
     fetchDeckNames(),
   ]);
 
-  // deckNames is authoritative for existence: a deck reached via a stale
-  // history entry (renamed/deleted) won't be in it, and findNotes would just
-  // return [] and render a phantom empty deck under the old name.
-  const exists = allDeckNames.includes(deckName);
-
-  const subdecks = subdecksOf(allDeckNames, deckName).sort(compareDeckPaths);
-
-  const notes = await fetchNotes(noteIds);
+  // Only an authoritative deck list can confirm a stale history entry.
+  // Resolving a missing reserved name by ID also rejects the note lookup.
+  if (names.status === "rejected") throw names.reason;
+  if (!names.value.includes(deckName)) return null;
+  if (ids.status === "rejected") throw ids.reason;
+  const subdecks = subdecksOf(names.value, deckName).sort(compareDeckPaths);
+  const notes = await fetchNotes(ids.value);
 
   const allCardIds = notes.flatMap((n) => n.cards ?? []);
   let suspendedCardIds: number[] = [];
@@ -75,7 +74,7 @@ async function fetchDeckData(deckName: string) {
     }
   }
 
-  return { subdecks, notes, suspendedCardIds, noteDecks, noteFlags, exists };
+  return { subdecks, notes, suspendedCardIds, noteDecks, noteFlags };
 }
 
 // The `?note=` link target, as a note id. Anything that isn't one — a truncated
@@ -154,10 +153,10 @@ export function DeckDetailPage() {
   // breadcrumb click) before it resolves. Read in the rename handler to detect
   // that — refs can't be read during render, so the effect below keeps it fresh.
   const liveDeckName = useRef(deckName);
-  const generation = useRef(0);
+  const pendingLoad = useRef<symbol | null>(null);
   const dueRequest = useRef(0);
   const invalidateReads = useCallback(() => {
-    generation.current++;
+    pendingLoad.current = null;
     dueRequest.current++;
   }, []);
   useLayoutEffect(() => {
@@ -222,16 +221,16 @@ export function DeckDetailPage() {
     [refreshDue, subdecks],
   );
 
-  // One generation for both mount and background loads. Publishing a local
-  // write also invalidates reads that began before the write finished.
+  // Only the latest full snapshot may publish, including after navigation.
   const load = useCallback(async (initial: boolean) => {
     if (liveDeckName.current !== deckName) return;
-    const request = ++generation.current;
+    const request = Symbol();
+    pendingLoad.current = request;
     dueRequest.current++;
     try {
       const data = await fetchDeckData(deckName);
-      if (request !== generation.current) return;
-      if (!data.exists) {
+      if (request !== pendingLoad.current) return;
+      if (!data) {
         const renamedTo = resolveDeckRedirect(deckName);
         navigate(renamedTo ? `/decks/${encodeURIComponent(renamedTo)}` : "/", { replace: true });
         return;
@@ -245,32 +244,42 @@ export function DeckDetailPage() {
       setRefreshFailed(false);
       await refreshDue(data.subdecks);
     } catch {
-      if (request !== generation.current) return;
+      if (request !== pendingLoad.current) return;
       if (initial) setError("Could not load notes. Make sure Anki is running.");
       else setRefreshFailed(true);
     } finally {
-      if (request === generation.current) setLoading(false);
+      if (request === pendingLoad.current) {
+        pendingLoad.current = null;
+        setLoading(false);
+      }
     }
   }, [deckName, navigate, refreshDue]);
+
+  // A partial patch cannot replace an in-flight full refresh. That refresh
+  // may include unrelated deletions, additions or sync changes. Restart it
+  // after the write so neither the patch nor those changes are lost.
+  const refreshAfterPatch = useCallback((countsChanged: boolean) => {
+    if (liveDeckName.current !== deckName) return;
+    if (pendingLoad.current) return load(false);
+    if (countsChanged) return refreshDueForView();
+  }, [deckName, load, refreshDueForView]);
 
   const refresh = useCallback(async (updatedNote?: Note) => {
     if (liveDeckName.current !== deckName) return;
     if (updatedNote && notes.some((n) => n.noteId === updatedNote.noteId)) {
-      generation.current++;
       setNotes((prev) => prev.map((n) => n.noteId === updatedNote.noteId ? updatedNote : n));
-      await refreshDueForView();
+      await refreshAfterPatch(true);
     } else {
       await load(false);
     }
-  }, [deckName, notes, refreshDueForView, load]);
+  }, [deckName, notes, refreshAfterPatch, load]);
 
   const flagsChanged = useCallback(() => {
-    if (liveDeckName.current === deckName) generation.current++;
-  }, [deckName]);
+    void refreshAfterPatch(false);
+  }, [refreshAfterPatch]);
 
   const changedCards = useCallback((moved?: Note[], target?: string) => {
     if (liveDeckName.current !== deckName) return;
-    generation.current++;
     if (moved && target) {
       setNoteDecks((prev) => {
         const next = { ...prev };
@@ -278,8 +287,8 @@ export function DeckDetailPage() {
         return next;
       });
     }
-    void refreshDueForView();
-  }, [deckName, refreshDueForView]);
+    void refreshAfterPatch(true);
+  }, [deckName, refreshAfterPatch]);
 
   useEffect(() => {
     if (renamedSelfTo.current === deckName) {
@@ -349,6 +358,7 @@ export function DeckDetailPage() {
       // forward any stale history to the new name.
       if (liveDeckName.current !== deckName) return;
 
+      const interruptedLoad = pendingLoad.current !== null;
       invalidateReads();
       // Rename the deck (and its subdecks) in place so the list, subdeck chips,
       // and due counts follow the new name without a reload. The plan maps every
@@ -368,11 +378,12 @@ export function DeckDetailPage() {
       });
 
       if (renamingSelf) {
-        // The opened deck's own name changed, so its URL is now stale — move to
-        // the new one, replacing the dead entry. Our state already matches, so
-        // the destination render and load effect skip the reload and spinner.
-        renamedSelfTo.current = newName;
-        setSelfRenameTo(newName);
+        // An interrupted refresh may have other changes to publish. Allow
+        // the new route to load normally in that case.
+        if (!interruptedLoad) {
+          renamedSelfTo.current = newName;
+          setSelfRenameTo(newName);
+        }
         navigate(`/decks/${encodeURIComponent(newName)}`, { replace: true });
       } else {
         // A scoped subdeck rename stays put on the parent deck's page. Carry the
@@ -380,6 +391,7 @@ export function DeckDetailPage() {
         // to the card list so its scoped segment moves with it.
         setScopedDeck((prev) => (prev ? rename(prev) : prev));
         setScopeRenames(renames);
+        if (interruptedLoad) void load(false);
       }
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : "Rename failed.");

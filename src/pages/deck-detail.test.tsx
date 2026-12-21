@@ -2,6 +2,7 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   render,
+  fireEvent,
   screen,
   cleanup,
   waitFor,
@@ -29,7 +30,10 @@ const { state, reset, gate } = vi.hoisted(() => {
   };
   // An optional latch a test can set to hold renameDeck's final delete open,
   // simulating a slow round trip so a mid-flight navigation can race it.
-  const gate = { wait: null as Promise<void> | null };
+  const gate = {
+    wait: null as Promise<void> | null,
+    notes: null as Promise<void> | null,
+  };
   const reset = () => {
     state.decks = new Set(["Spanish", "Spanish::Verbs", "Other"]);
     state.cardDeck = new Map([
@@ -43,6 +47,7 @@ const { state, reset, gate } = vi.hoisted(() => {
       [3, 30],
     ]);
     gate.wait = null;
+    gate.notes = null;
   };
   reset();
   return { state, reset, gate };
@@ -92,8 +97,11 @@ const syncMock = vi.hoisted(() => ({
 vi.mock("@/lib/sync-context", () => ({ useSync: () => syncMock.value }));
 
 vi.mock("@/lib/anki-fetch", () => ({
-  ankiMulti: async (actions: { params: { query: string } }[]) =>
-    actions.map(({ params }) => ({ ok: true, value: matchDeckQuery(params.query) })),
+  ankiMulti: async (actions: { action: string; params: { query: string } }[]) =>
+    actions.map(({ action, params }) => ({
+      ok: true,
+      value: action === "setSpecificValueOfCard" ? [true] : matchDeckQuery(params.query),
+    })),
   ankiFetch: vi.fn(async (action: string, params: FetchParams = {}) => {
     switch (action) {
       case "findNotes": {
@@ -104,14 +112,20 @@ vi.mock("@/lib/anki-fetch", () => ({
         return noteIds;
       }
       case "findCards": {
-        const deck = [...state.decks][Number(params.query?.slice(4)) - 1];
-        return [...state.cardDeck].filter(([, d]) => d === deck).map(([cid]) => cid);
+        const names = params.query?.split(" OR ")
+          .map((term) => [...state.decks][Number(term.slice(4)) - 1]);
+        return [...state.cardDeck].filter(([, d]) => names?.includes(d)).map(([cid]) => cid);
       }
       case "getDeckStats":
         return Object.fromEntries([...state.decks].map((name, i) => [
           i + 1, { total_in_deck: [...state.cardDeck.values()].filter((d) => d === name).length },
         ]));
       case "notesInfo":
+        if (gate.notes) {
+          const wait = gate.notes;
+          gate.notes = null;
+          await wait;
+        }
         return (params.notes ?? []).map((nid: number) => ({
           noteId: nid,
           modelName: "Basic",
@@ -180,6 +194,7 @@ vi.mock("@/components/card-form", () => ({
   ),
 }));
 
+import { recordDeckRedirect } from "@/lib/deck-redirects";
 import { DeckDetailPage } from "./deck-detail";
 import { ankiFetch, fetchAllDueCounts } from "@/lib/anki-fetch";
 
@@ -624,4 +639,33 @@ it("discards a late background refresh from a different deck", async () => {
   await act(async () => old.resolve([1, 2]));
   expect(screen.queryByText("Front 1")).toBeNull();
   expect(screen.getByText("Front 3")).toBeTruthy();
+});
+
+it("redirects a missing reserved deck even when resolving its ID fails", async () => {
+  recordDeckRedirect("Current", "Other");
+  renderPage("/decks/Current");
+  await screen.findByText("Front 3");
+  expect(screen.getByTestId("location").textContent).toBe("/decks/Other");
+});
+
+it("returns home from a deleted reserved deck without a redirect", async () => {
+  renderPage("/decks/Filtered");
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/"));
+});
+
+it("retains a concurrent deletion when a flag write interrupts a full refresh", async () => {
+  const { applySync } = renderPage();
+  const row = (await screen.findByText("Front 1")).closest<HTMLElement>("[data-note-id]")!;
+  const old = Promise.withResolvers<void>();
+  gate.notes = old.promise;
+  syncMock.value = { ...syncMock.value, refreshedAt: 123 };
+  applySync();
+  await waitFor(() => expect(gate.notes).toBeNull());
+  state.noteCard.delete(2);
+  row.focus();
+  fireEvent.keyDown(row, { key: "2", metaKey: true });
+  await waitFor(() => expect(screen.queryByText("Front 2")).toBeNull());
+  await act(async () => old.resolve());
+  expect(screen.queryByText("Front 2")).toBeNull();
+  expect(screen.getByText("Front 1")).toBeTruthy();
 });
