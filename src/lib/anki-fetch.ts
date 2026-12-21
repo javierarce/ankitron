@@ -32,15 +32,34 @@ const STATS_MUTATING = new Set([
   "forgetCards",
 ]);
 
+// AnkiConnect accepts one socket per event-loop tick and defaults to a
+// backlog of five. Bursts (deck counts, flags, images) can otherwise reset
+// the next connection. Queue before sending, since retrying a write is unsafe.
+const MAX_IN_FLIGHT = 3;
+let inFlight = 0;
+const waiting: Array<() => void> = [];
+
 export async function ankiFetch<T = unknown>(
   action: string,
   params?: Record<string, unknown>
 ): Promise<T> {
-  const result = await ankiTransport<T>(action, params);
-  // Only a SUCCESSFUL mutation invalidates — a rejected grade or failed
-  // delete wrote nothing, so the cache is still right.
-  if (STATS_MUTATING.has(action)) clearStatsCache();
-  return result;
+  if (inFlight < MAX_IN_FLIGHT) {
+    inFlight++;
+  } else {
+    await new Promise<void>((resolve) => waiting.push(resolve));
+  }
+
+  try {
+    const result = await ankiTransport<T>(action, params);
+    // Only successful mutations invalidate the Stats cache.
+    if (STATS_MUTATING.has(action)) clearStatsCache();
+    return result;
+  } finally {
+    // Hand the slot directly to the oldest waiter, even on failure.
+    const next = waiting.shift();
+    if (next) next();
+    else inFlight--;
+  }
 }
 
 async function ankiTransport<T>(
@@ -203,14 +222,19 @@ export async function fetchDueCount(deckName: string): Promise<DueCounts> {
  */
 export async function fetchAllNoteCounts(
   deckNames: string[],
+  signal?: AbortSignal,
 ): Promise<Record<string, number>> {
-  const results = await Promise.all(
-    deckNames.map(async (deck) => ({ deck, count: await fetchNoteCount(deck) })),
-  );
+  // Leave one transport slot for interactive requests. Pull the next deck
+  // only when a count finishes so navigation can stop the remaining work.
   const counts: Record<string, number> = {};
-  for (const { deck, count } of results) {
-    counts[deck] = count;
+  const decks = deckNames.values();
+  async function countDecks() {
+    for (const deck of decks) {
+      signal?.throwIfAborted();
+      counts[deck] = await fetchNoteCount(deck);
+    }
   }
+  await Promise.all(Array.from({ length: MAX_IN_FLIGHT - 1 }, countDecks));
   return counts;
 }
 

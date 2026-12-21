@@ -9,8 +9,7 @@
 // flag, so writing goes through setSpecificValueOfCard (the raw `flags` column,
 // which isn't a guarded key) and reading is inferred from `flag:N` searches.
 
-import { ankiFetch } from "./anki-fetch";
-import { findCardIds } from "./cards";
+import { ankiFetch, ankiMulti } from "./anki-fetch";
 
 export interface FlagDef {
   /** Anki's flag number, 1–7 (0 is "no flag"). */
@@ -71,13 +70,17 @@ export async function fetchCardFlags(
   const flags = new Map<number, number>();
   if (cardIds.length === 0) return flags;
   const wanted = new Set(cardIds);
-  const perFlag = await Promise.all(
-    FLAGS.map((f) =>
-      findCardIds(`flag:${f.value}`).then((ids) => [f.value, ids] as const),
-    ),
+  const perFlag = await ankiMulti<number[]>(
+    FLAGS.map(({ value }) => ({
+      action: "findCards",
+      params: { query: `flag:${value}` },
+    })),
   );
-  for (const [value, ids] of perFlag) {
-    for (const id of ids) if (wanted.has(id)) flags.set(id, value);
+  for (const [index, result] of perFlag.entries()) {
+    if (!result.ok) throw new Error(result.error);
+    for (const id of result.value) {
+      if (wanted.has(id)) flags.set(id, FLAGS[index].value);
+    }
   }
   return flags;
 }
