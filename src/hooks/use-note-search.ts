@@ -9,7 +9,7 @@ import {
   hasOperators,
   type SuggestionSources,
 } from "@/lib/search-query";
-import { findNoteIds } from "@/lib/notes";
+import { findDeckNoteIds } from "@/lib/notes";
 import { stripCloze } from "@/lib/cloze";
 import { stripHtml } from "@/lib/html-text";
 import { foldText } from "@/lib/fold-text";
@@ -165,7 +165,7 @@ export function useNoteSearch({
     const key = contextQ;
     let cancelled = false;
     const handle = setTimeout(() => {
-      findNoteIds(`deck:"${deckName}" (${key})`)
+      findDeckNoteIds(deckName, key)
         .then((ids) => !cancelled && setContextResult({ key, ids: new Set(ids) }))
         .catch(() => !cancelled && setContextResult({ key, ids: new Set() }));
     }, 150);
@@ -184,7 +184,7 @@ export function useNoteSearch({
     const key = effective;
     let cancelled = false;
     const handle = setTimeout(() => {
-      findNoteIds(`deck:"${deckName}" (${key})`)
+      findDeckNoteIds(deckName, key)
         .then((ids) => !cancelled && setBackendResult({ key, ids: new Set(ids) }))
         .catch(() => !cancelled && setBackendResult({ key, ids: new Set() }));
     }, 150);

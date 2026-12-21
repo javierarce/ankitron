@@ -1,3 +1,4 @@
+import { deferred } from "@/test/deferred";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCardFlags } from "./flags";
 import {
@@ -279,12 +280,11 @@ describe("fetchDueCount", () => {
     expect(due).toEqual({ new: 5, learn: 3, review: 10 });
   });
 
-  it("returns zeros when the request fails", async () => {
+  it("rejects when the request fails", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch.mockRejectedValueOnce(new Error("network error"));
 
-    const due = await fetchDueCount("Missing");
-    expect(due).toEqual({ new: 0, learn: 0, review: 0 });
+    await expect(fetchDueCount("Missing")).rejects.toThrow("network error");
   });
 });
 
@@ -333,22 +333,34 @@ describe("fetchAllDueCounts", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it("returns zeroed counts for every deck when the stats request fails", async () => {
-    const mockFetch = vi.mocked(globalThis.fetch);
-    mockFetch.mockRejectedValue(new Error("network error"));
+  it.each([{}, { 2: { deck_id: 2, new_count: 0, learn_count: 0 } }])(
+    "rejects incomplete stats %o", async (stats) => {
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(Response.json({ result: stats, error: null }))
+        .mockResolvedValueOnce(Response.json({ result: { Spanish: 2 }, error: null }));
+      await expect(fetchAllDueCounts(["Spanish"])).rejects.toThrow();
+    },
+  );
 
-    const counts = await fetchAllDueCounts(["Spanish", "Spanish::Verbs"]);
-
-    expect(counts["Spanish"]).toEqual({ new: 0, learn: 0, review: 0 });
-    expect(counts["Spanish::Verbs"]).toEqual({ new: 0, learn: 0, review: 0 });
+  it.each([{ ids: [] }, { ids: [42] }])("checks the hidden built-in deck independently (%j)", async ({ ids }) => {
+    const mock = vi.mocked(globalThis.fetch);
+    mock.mockResolvedValueOnce(Response.json({ result: {}, error: null }))
+      .mockResolvedValueOnce(Response.json({ result: { Default: 1 }, error: null }))
+      .mockResolvedValueOnce(Response.json({ result: ids, error: null }));
+    const counts = fetchAllDueCounts(["Default"]);
+    if (ids.length) await expect(counts).rejects.toThrow(/Missing deck stats/);
+    else await expect(counts).resolves.toEqual({ Default: { new: 0, learn: 0, review: 0 } });
+    expect(JSON.parse(mock.mock.calls[2][1]?.body as string)).toMatchObject({
+      action: "findCards", params: { query: "did:1 -deck:filtered" },
+    });
   });
 
-  it("rejects on stats failure when throwOnError is set", async () => {
+  it("rejects on stats failure", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch.mockRejectedValue(new Error("network error"));
 
     await expect(
-      fetchAllDueCounts(["Spanish", "Spanish::Verbs"], { throwOnError: true }),
+      fetchAllDueCounts(["Spanish", "Spanish::Verbs"]),
     ).rejects.toThrow("network error");
   });
 });
@@ -410,7 +422,7 @@ describe("fetchAllNoteCounts", () => {
     expect(counts["Spanish::Verbs"]).toBe(2);
   });
 
-  it("returns 0 for a deck whose request fails, without failing the rest", async () => {
+  it("omits a deck whose request fails, without failing the rest", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch
       .mockResolvedValueOnce(
@@ -421,6 +433,61 @@ describe("fetchAllNoteCounts", () => {
     const counts = await fetchAllNoteCounts(["Spanish", "Spanish::Verbs"]);
 
     expect(counts["Spanish"]).toBe(2);
-    expect(counts["Spanish::Verbs"]).toBe(0);
+    expect(counts["Spanish::Verbs"]).toBeUndefined();
   });
+});
+
+describe("request scheduling", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("reserves foreground capacity and drops queued reads when a card disappears", async () => {
+    const gate = deferred<void>();
+    const actions: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
+      const { action } = JSON.parse(init.body);
+      actions.push(action);
+      if (action === "retrieveMediaFile") await gate.promise;
+      return Response.json({ result: true, error: null });
+    }));
+    const controller = new AbortController();
+    const media = Promise.allSettled(Array.from({ length: 60 }, (_, i) =>
+      ankiFetch("retrieveMediaFile", { filename: String(i) }, { signal: controller.signal }),
+    ));
+    const navigation = ankiFetch("deckNames");
+    const dispatched = actions.slice();
+    controller.abort();
+    gate.resolve();
+    await navigation;
+    const results = await media;
+    expect(dispatched).toEqual(["retrieveMediaFile", "retrieveMediaFile", "deckNames"]);
+    expect(actions).toEqual(dispatched);
+    expect(results.filter((r) => r.status === "rejected")).toHaveLength(58);
+  });
+
+  it("uses a deadline and never replays failed writes", async () => {
+    const send = vi.fn(async (_url, init) => {
+      expect(init.signal).toBeDefined();
+      return new Response("unavailable", { status: 503 });
+    });
+    vi.stubGlobal("fetch", send);
+    await expect(ankiFetch("updateNote")).rejects.toThrow("HTTP 503");
+    expect(send).toHaveBeenCalledOnce();
+  });
+});
+
+it("rejects nested flag failures and stops before dispatching another batch", async () => {
+  const { setNoteFlag } = await import("./flags");
+  const send = vi.fn(async () => Response.json({
+    result: Array.from({ length: 25 }, (_, i) => ({
+      result: i === 1 ? [[false, "Card was not found"]] : [true], error: null,
+    })), error: null,
+  }));
+  vi.stubGlobal("fetch", send);
+  try {
+    await expect(setNoteFlag(Array.from({ length: 60 }, (_, i) => i), 1))
+      .rejects.toThrow("Card was not found");
+    expect(send).toHaveBeenCalledOnce();
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

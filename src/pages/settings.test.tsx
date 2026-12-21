@@ -19,7 +19,7 @@ const mock = vi.hoisted(() => {
     sync,
     reconnect,
     refresh: () => {},
-    noteSyncAttempt: () => {},
+    syncAfterReview: () => {},
     pageLoading: false,
     registerPageLoad: () => () => {},
   } as SyncContextValue;

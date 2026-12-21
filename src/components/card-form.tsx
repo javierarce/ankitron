@@ -8,9 +8,8 @@ import { CLOZE_OPEN_RE, hasClozePattern } from "@/lib/cloze";
 import { basicFieldKeys, isClozeNote, orderedFieldNames } from "@/lib/note-fields";
 import {
   addNote,
-  addTagsToNotes,
-  deleteNotes,
-  updateNote,
+  replaceNote,
+  saveNoteEdits,
   type NewNote,
 } from "@/lib/notes";
 import { CLOZE_TYPED_MODEL, ensureClozeTypedModel } from "@/lib/cloze-typed-model";
@@ -94,7 +93,7 @@ interface CardFormProps {
 
 export function CardForm({
   deckName,
-  note,
+  note: initialNote,
   onClose,
   onSaved,
   position,
@@ -107,6 +106,9 @@ export function CardForm({
   onDelete,
   blocked,
 }: CardFormProps) {
+  // Keep the baseline paired with the draft across background refreshes.
+  const [note] = useState(initialNote);
+  const submitting = useRef(false);
   const noteFields = note?.fields ?? {};
 
   function extractValue(field: unknown): string {
@@ -212,6 +214,7 @@ export function CardForm({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    if (submitting.current) return;
 
     const isClozeForm = !isBasicForm;
 
@@ -237,6 +240,7 @@ export function CardForm({
       }
     }
 
+    submitting.current = true;
     setSaving(true);
     setError(null);
 
@@ -260,81 +264,12 @@ export function CardForm({
               : "Basic";
 
       if (isEdit && cardType === initialType) {
-        // Only write what actually changed. Walking a selection and hitting
-        // "Update Card" on every card would otherwise bump `mod` and re-sync
-        // each one even when untouched.
-        const fieldsChanged = customModel
-          ? customFields.some((f) => (customValues[f.name] ?? "") !== f.initial)
+        const values = customModel
+          ? customValues
           : isClozeForm
-            ? clozeText !== initialClozeText || backExtra !== initialBackExtra
-            : front !== initialFront || back !== initialBack;
-        const tagsChanged =
-          [...tags].sort().join("\u0000") !==
-          [...initialTags].sort().join("\u0000");
-
-        if (fieldsChanged || tagsChanged) {
-          // One updateNote call writes fields and tags together. Tags are
-          // replaced wholesale — the previous removeTags-per-tag loop plus
-          // addTags took N+1 requests and could fail midway, leaving the note
-          // stripped of all its tags.
-          const payload: {
-            id: number;
-            fields?: Record<string, string>;
-            tags?: string[];
-          } = { id: note.noteId };
-          if (fieldsChanged) {
-            let fields: Record<string, string>;
-            if (customModel) {
-              // Only send the fields that actually changed.
-              fields = {};
-              for (const f of customFields) {
-                const value = customValues[f.name] ?? "";
-                if (value !== f.initial) fields[f.name] = value;
-              }
-            } else if (isClozeForm) {
-              fields = { Text: clozeText, "Back Extra": backExtra };
-            } else {
-              fields = { [frontKey]: front, [backKey]: back };
-            }
-            payload.fields = fields;
-          }
-          if (tagsChanged) payload.tags = tags;
-          await updateNote(payload);
-        }
-        if (fieldsChanged || tagsChanged) {
-          const updatedFields = { ...note.fields };
-          if (customModel) {
-            for (const f of customFields) {
-              if (updatedFields[f.name])
-                updatedFields[f.name] = {
-                  ...updatedFields[f.name],
-                  value: customValues[f.name] ?? "",
-                };
-            }
-          } else if (isClozeForm) {
-            if (updatedFields.Text)
-              updatedFields.Text = { ...updatedFields.Text, value: clozeText };
-            if (updatedFields["Back Extra"])
-              updatedFields["Back Extra"] = {
-                ...updatedFields["Back Extra"],
-                value: backExtra,
-              };
-          } else {
-            if (updatedFields[frontKey])
-              updatedFields[frontKey] = { ...updatedFields[frontKey], value: front };
-            if (updatedFields[backKey])
-              updatedFields[backKey] = { ...updatedFields[backKey], value: back };
-          }
-          // Stamp the edit time locally: the "Recently modified" sort reads
-          // `mod`, and an in-place patch never refetches Anki's value, so
-          // without this the edited note would keep its old list position.
-          savedNote = {
-            ...note,
-            fields: updatedFields,
-            tags,
-            mod: Math.floor(Date.now() / 1000),
-          };
-        }
+            ? { Text: clozeText, "Back Extra": backExtra }
+            : { [frontKey]: front, [backKey]: back };
+        savedNote = await saveNoteEdits(note, values, tags);
       } else {
         const noteData: NewNote = isClozeForm
           ? {
@@ -350,33 +285,10 @@ export function CardForm({
               tags,
             };
 
-        const noteId = await addNote(noteData);
-        if (tags.length > 0 && noteId) {
-          await addTagsToNotes([noteId], tags);
-        }
         if (isEdit) {
-          await deleteNotes([note.noteId]);
-          // A type change replaces the note with a new id. Report the rebuilt
-          // note so a sequential editor can refresh on close and repoint its
-          // run at the new id for correct back-navigation.
-          savedNote = {
-            ...note,
-            noteId,
-            // The new note has fresh card ids we haven't fetched; drop the
-            // deleted note's so a later deck change falls back to findCards.
-            cards: undefined,
-            modelName,
-            tags,
-            fields: isClozeForm
-              ? {
-                  Text: { value: clozeText, order: 0 },
-                  "Back Extra": { value: backExtra, order: 1 },
-                }
-              : {
-                  Front: { value: front, order: 0 },
-                  Back: { value: back, order: 1 },
-                },
-          };
+          savedNote = await replaceNote(note, noteData);
+        } else {
+          await addNote(noteData);
         }
       }
       if (onSaved) {
@@ -388,6 +300,7 @@ export function CardForm({
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to save card");
     } finally {
+      submitting.current = false;
       setSaving(false);
     }
   }
@@ -461,6 +374,7 @@ export function CardForm({
       width="2xl"
       scrollable
       blocked={blocked}
+      busy={saving}
       onClose={onClose}
       panelRef={modalRef}
     >

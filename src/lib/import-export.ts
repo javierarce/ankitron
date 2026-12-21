@@ -1,3 +1,5 @@
+import { isCardInDeck } from "./deck";
+import { findDeckNoteIds, fetchNotes } from "./notes";
 import { Note } from "./types";
 import { ankiFetch } from "./anki-fetch";
 import { CLOZE_TYPED_MODEL } from "./cloze-typed-model";
@@ -26,14 +28,14 @@ export interface ExportedNote {
    * Note's last-modified time (epoch seconds) when it was exported. Used on a
    * same-deck re-import to avoid clobbering a note the user has edited in Anki
    * since the export was taken. Absent on older exports and when AnkiConnect
-   * doesn't report it — in which case we fall back to overwriting.
+   * doesn't report it — in which case we ask before overwriting.
    */
   mod?: number;
 }
 
 export interface ExportedDeck {
   deckName: string;
-  exportedAt: string;
+  exportedAt?: string;
   notes: ExportedNote[];
 }
 
@@ -41,19 +43,15 @@ export interface ImportResult {
   updated: number;
   added: number;
   skipped: number;
-  /**
-   * Notes left alone by the stale-import guard: their live copy in Anki has a
-   * newer `mod` than the export. Counted separately from `skipped` (duplicates)
-   * so the UI can explain why and offer a forced overwrite.
-   */
-  staleSkipped: number;
+  /** Only these notes may be retried, against the version the user saw. */
+  stale: { note: ExportedNote & { noteId: number }; snapshot: string }[];
   errors: string[];
 }
 
 /**
  * One-line summary of what an import did, e.g. "15 notes added" or
  * "2 notes updated · 3 notes added". Zero counts are dropped so we never show
- * noise like "0 notes updated"; staleSkipped is explained separately in the UI.
+ * noise like "0 notes updated"; stale data is explained separately in the UI.
  */
 export function summarizeImport(result: ImportResult): string {
   const noun = (n: number) => `${n} note${n === 1 ? "" : "s"}`;
@@ -76,12 +74,6 @@ export interface ImportOptions {
    * silently update cards in the *source* deck via their noteIds.
    */
   addOnly?: boolean;
-  /**
-   * Bypass the stale-import guard: update matched notes even when their live
-   * copy in Anki has a newer `mod` than the export. Meant for an explicit
-   * user choice after a first import reported stale skips — never the default.
-   */
-  overwriteStale?: boolean;
 }
 
 export function flattenFields(fields: Note["fields"]): Record<string, string> {
@@ -212,21 +204,61 @@ export function resolveCardTargets(
   return [resolveTargetDeck(rootTarget, sourceRoot, note.deck)];
 }
 
-export function isExportedDeck(data: unknown): data is ExportedDeck {
-  if (!data || typeof data !== "object") return false;
+function nonempty(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0;
+}
+
+export function validateExportedDeck(data: unknown): asserts data is ExportedDeck {
+  if (!data || typeof data !== "object") throw new Error("Expected a deck object.");
   const d = data as Record<string, unknown>;
-  if (typeof d.deckName !== "string") return false;
-  if (!Array.isArray(d.notes)) return false;
-  return d.notes.every((n) => {
-    if (!n || typeof n !== "object") return false;
-    const note = n as Record<string, unknown>;
-    return (
-      typeof note.modelName === "string" &&
-      note.fields !== null &&
-      typeof note.fields === "object" &&
-      Array.isArray(note.tags)
-    );
-  });
+  if (!nonempty(d.deckName)) throw new Error("Missing deckName.");
+  if (d.exportedAt !== undefined &&
+      (!nonempty(d.exportedAt) || !Number.isFinite(Date.parse(d.exportedAt)))) {
+    throw new Error("Invalid exportedAt timestamp.");
+  }
+  if (!Array.isArray(d.notes)) throw new Error("Expected an array of notes.");
+  const ids = new Set<number>();
+  for (const [index, entry] of d.notes.entries()) {
+    const invalid = (field: string) => new Error(`Note ${index + 1} has invalid ${field}.`);
+    if (!entry || typeof entry !== "object") throw invalid("data");
+    const note = entry as Record<string, unknown>;
+    if (!nonempty(note.modelName)) throw invalid("modelName");
+    if (!note.fields || typeof note.fields !== "object" || Array.isArray(note.fields) ||
+        !Object.keys(note.fields).length) throw invalid("fields");
+    for (const [key, value] of Object.entries(note.fields)) {
+      if (!nonempty(key) || typeof value !== "string") throw invalid(`fields.${key}`);
+    }
+    if (!Array.isArray(note.tags) || !note.tags.every((t) => typeof t === "string")) {
+      throw invalid("tags");
+    }
+    if (note.noteId !== undefined) {
+      const id = note.noteId;
+      if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0 || ids.has(id)) {
+        throw invalid("or duplicate noteId");
+      }
+      ids.add(id);
+    }
+    if (note.mod !== undefined &&
+        (typeof note.mod !== "number" || !Number.isSafeInteger(note.mod) || note.mod < 0)) {
+      throw invalid("mod");
+    }
+    if (note.deck !== undefined && !nonempty(note.deck)) throw invalid("deck");
+    if (note.cardDecks !== undefined &&
+        (!Array.isArray(note.cardDecks) || !note.cardDecks.length ||
+         !note.cardDecks.every(nonempty) ||
+         (note.deck !== undefined && note.deck !== note.cardDecks[0]))) {
+      throw invalid("cardDecks");
+    }
+  }
+}
+
+export function isExportedDeck(data: unknown): data is ExportedDeck {
+  try {
+    validateExportedDeck(data);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -264,62 +296,73 @@ async function placeCards(
   }
 }
 
-async function importOne(
-  cardTargets: string[],
-  note: ExportedNote,
-  existingIds: Set<number>,
+async function updateExisting(
+  root: string,
+  note: ExportedNote & { noteId: number },
   result: ImportResult,
   deps: ImportDeps,
-  options: ImportOptions,
+  expectedSnapshot?: string,
+) {
+  const id = note.noteId;
+  try {
+    const [live] = await deps.ankiFetch<Note[]>("notesInfo", { notes: [id] });
+    if (live?.noteId !== id || !live.cards?.length) {
+      throw new Error("Could not verify the note and its cards.");
+    }
+    if (live.modelName !== note.modelName ||
+        Object.keys(note.fields).some((key) => !Object.hasOwn(live.fields, key))) {
+      throw new Error("The note type or fields do not match.");
+    }
+    // A field edit affects every sibling, including cards filed elsewhere.
+    const groups = await deps.ankiFetch<Record<string, number[]>>("getDecks", {
+      cards: live.cards,
+    });
+    const cards = new Set(Object.values(groups).flat());
+    if (Object.keys(groups).some((name) => !isCardInDeck(name, root)) ||
+        live.cards.some((card) => !cards.has(card))) {
+      throw new Error(`Could not verify that all cards belong to "${root}".`);
+    }
+
+    // Anki timestamps have second precision. Compare content too, so another
+    // edit while the confirmation is open cannot inherit the user's consent.
+    const snapshot = () => JSON.stringify([live.mod, live.fields, live.tags, live.cards, groups]);
+    if (expectedSnapshot !== undefined) {
+      if (snapshot() !== expectedSnapshot) {
+        throw new Error("The note changed. Import again to review it.");
+      }
+    } else if (note.mod == null || live.mod == null || live.mod > note.mod) {
+      result.stale.push({ note, snapshot: snapshot() });
+      return;
+    }
+
+    await deps.ankiFetch("updateNoteFields", { note: { id, fields: note.fields } });
+    // Preserve Anki-managed tags such as leech and marked.
+    const newTags = note.tags.filter((t) => t && !live.tags.includes(t));
+    if (newTags.length > 0) {
+      await deps.ankiFetch("addTags", { notes: [id], tags: newTags.join(" ") });
+    }
+    result.updated += 1;
+  } catch (err) {
+    result.errors.push(`Update ${id}: ${err instanceof Error ? err.message : "failed"}`);
+  }
+}
+
+export async function retryStaleNotes(root: string, previous: ImportResult, deps: ImportDeps) {
+  const result: ImportResult = { ...previous, stale: [], errors: [...previous.errors] };
+  for (const { note, snapshot } of previous.stale) {
+    await updateExisting(root, note, result, deps, snapshot);
+  }
+  return result;
+}
+
+async function addNew(
+  cardTargets: string[],
+  note: ExportedNote,
+  result: ImportResult,
+  deps: ImportDeps,
 ) {
   const targetDeck = cardTargets[0];
-  const tags = (note.tags ?? []).map((t) => String(t)).filter(Boolean);
-
-  if (note.noteId && existingIds.has(note.noteId)) {
-    try {
-      const existing = await deps.ankiFetch<Note[]>("notesInfo", {
-        notes: [note.noteId],
-      });
-      const existingNote = existing[0];
-      const existingMod = existingNote?.mod;
-
-      // Stale-import guard: if the live note has been edited since this export
-      // was taken, leave it alone rather than overwriting the user's newer work.
-      // Only applies when both timestamps are known; otherwise we overwrite.
-      if (
-        !options.overwriteStale &&
-        typeof note.mod === "number" &&
-        typeof existingMod === "number" &&
-        existingMod > note.mod
-      ) {
-        result.staleSkipped += 1;
-        return;
-      }
-
-      await deps.ankiFetch("updateNoteFields", {
-        note: { id: note.noteId, fields: note.fields },
-      });
-
-      // Merge tags (union) instead of replacing them. A wholesale replace would
-      // strip Anki-managed tags like `leech`/`marked` and anything the user
-      // added since exporting — re-importing should never destroy those.
-      const currentTags = existingNote?.tags ?? [];
-      const newTags = tags.filter((t) => !currentTags.includes(t));
-      if (newTags.length > 0) {
-        await deps.ankiFetch("addTags", {
-          notes: [note.noteId],
-          tags: newTags.join(" "),
-        });
-      }
-      result.updated += 1;
-    } catch (err) {
-      result.errors.push(
-        `Update ${note.noteId}: ${err instanceof Error ? err.message : "failed"}`,
-      );
-    }
-    return;
-  }
-
+  const tags = note.tags.filter(Boolean);
   try {
     if (note.modelName === CLOZE_TYPED_MODEL) {
       await deps.ensureClozeTypedModel();
@@ -369,7 +412,7 @@ export async function importDeck(
 ): Promise<ImportResult> {
   const existingIds = new Set<number>();
 
-  if (!options.addOnly) {
+  if (!options.addOnly && deckName === parsed.deckName) {
     const idsInFile = parsed.notes
       .map((n) => n.noteId)
       .filter((id): id is number => typeof id === "number");
@@ -379,11 +422,9 @@ export async function importDeck(
         "notesInfo",
         { notes: idsInFile },
       );
-      info.forEach((entry, i) => {
-        if (entry && "noteId" in entry && entry.noteId) {
-          existingIds.add(idsInFile[i]);
-        }
-      });
+      for (const entry of info) {
+        if (entry?.noteId) existingIds.add(entry.noteId);
+      }
     }
   }
 
@@ -396,7 +437,9 @@ export async function importDeck(
   // Recreate any subdecks the export spanned before adding cards, so addNote and
   // changeDeck land them in the right place instead of flattening into the root.
   const subdecks = new Set<string>();
-  for (const targets of cardTargetsByNote) {
+  for (const [i, targets] of cardTargetsByNote.entries()) {
+    const id = parsed.notes[i].noteId;
+    if (id && existingIds.has(id)) continue;
     for (const target of targets) {
       if (target !== deckName) subdecks.add(target);
     }
@@ -413,18 +456,17 @@ export async function importDeck(
     updated: 0,
     added: 0,
     skipped: 0,
-    staleSkipped: 0,
+    stale: [],
     errors: [],
   };
   for (let i = 0; i < parsed.notes.length; i += 1) {
-    await importOne(
-      cardTargetsByNote[i],
-      parsed.notes[i],
-      existingIds,
-      result,
-      deps,
-      options,
-    );
+    const note = parsed.notes[i];
+    const noteId = note.noteId;
+    if (noteId && existingIds.has(noteId)) {
+      await updateExisting(deckName, { ...note, noteId }, result, deps);
+    } else {
+      await addNew(cardTargetsByNote[i], note, result, deps);
+    }
   }
   return result;
 }
@@ -482,13 +524,11 @@ export async function exportDeckToJson(
 ): Promise<void> {
   let deckNotes = notes;
   if (!deckNotes) {
-    const noteIds = await ankiFetch<number[]>("findNotes", {
-      query: `deck:"${deckName}"`,
-    });
-    deckNotes =
-      noteIds.length === 0
-        ? []
-        : await ankiFetch<Note[]>("notesInfo", { notes: noteIds });
+    const noteIds = await findDeckNoteIds(deckName);
+    deckNotes = await fetchNotes(noteIds);
+    if (deckNotes.length !== noteIds.length) {
+      throw new Error("This deck changed during export. Refresh and export it again.");
+    }
   }
   const cardDecksByNoteId = await fetchCardDecksByNoteId(deckNotes, ankiFetch);
   const payload = buildExport(deckName, deckNotes, undefined, cardDecksByNoteId);

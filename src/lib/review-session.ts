@@ -77,10 +77,10 @@ export async function nextCard(
         await startDeckReview(deck);
         result = await fetchCurrentCard();
       }
-      // Anki's "current card" is collection-wide; only serve one that belongs
-      // to this deck (or the page's breadcrumb would mismatch the card).
-      // Anything else means this deck is done — advance to the next.
-      if (result && result.deckName && isCardInDeck(result.deckName, deck)) {
+      if (result) {
+        if (!isCardInDeck(result.deckName, deck)) {
+          throw new Error("Anki is still reviewing a different deck.");
+        }
         session.deckIdx = i;
         await startCardTimer();
         return { kind: "card", card: result };
@@ -96,17 +96,15 @@ export async function nextCard(
  * Re-enter review on the session's current deck, rebuilding the reviewer's
  * cached queue, then serve the next card. This is the shared recovery move
  * after anything that edits the collection under the open reviewer — undo,
- * suspend, adding a note, an edit that moved the card away. The re-enter
- * itself is best-effort: a failure is ignored so nextCard can surface any
- * real problem.
+ * suspend, adding a note, an edit that moved the card away.
  */
 export async function reenterAndLoad(
   session: ReviewSession,
 ): Promise<NextCardResult> {
   try {
     await startDeckReview(session.decks[session.deckIdx]);
-  } catch {
-    // ignore — nextCard will surface any real failure
+  } catch (error) {
+    return { kind: "error", error };
   }
   return nextCard(session);
 }
@@ -162,7 +160,7 @@ export async function refreshCurrentCard(
     const info = await fetchCardsInfo([cardId]);
     const ci = info[0];
     if (
-      ci &&
+      ci?.cardId === cardId &&
       ci.deckName &&
       isCardInDeck(ci.deckName, session.decks[session.deckIdx])
     ) {

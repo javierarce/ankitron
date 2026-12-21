@@ -26,7 +26,7 @@ import {
 import { stripCloze } from "@/lib/cloze";
 import { stripHtml, truncate } from "@/lib/html-text";
 import { noteDisplayFields } from "@/lib/note-fields";
-import { deckLeaf, isCardInDeck, type DeckRename } from "@/lib/deck";
+import { deckLeaf, deckParent, isCardInDeck, type DeckRename } from "@/lib/deck";
 import { createDeck } from "@/lib/decks";
 import { searchTerms } from "@/lib/search-query";
 import {
@@ -43,6 +43,7 @@ import { useBulkActions } from "@/hooks/use-bulk-actions";
 import { useTagUndo } from "@/hooks/use-tag-undo";
 import { useEditSequenceRun } from "@/hooks/use-edit-sequence-run";
 import { useCardListShortcuts } from "@/hooks/use-card-list-shortcuts";
+import { NoteRows } from "./note-rows";
 import { NoteRow } from "./card-list-note-row";
 import { SubdeckTree } from "./subdeck-tree";
 import { CardListToolbar } from "./card-list-toolbar";
@@ -80,8 +81,9 @@ interface CardListProps {
   scopeRenames?: DeckRename[] | null;
   /** Called after cards are suspended or unsuspended, so the parent can refresh due counts. */
   onSuspendChange?: () => void;
+  onFlagsChanged?: () => void;
   /** Called after cards are moved between (sub)decks, so the parent can refresh due counts. */
-  onCardsMoved?: () => void;
+  onCardsMoved?: (notes: Note[], target: string) => void;
   /**
    * Called after a card is added, edited, or deleted so the parent can refetch
    * the list in place. Without it these actions fall back to a full page
@@ -117,6 +119,7 @@ export function CardList({
   subdecks,
   scopeRenames,
   onSuspendChange,
+  onFlagsChanged,
   onCardsMoved,
   onChanged,
   showAddForm,
@@ -157,8 +160,8 @@ export function CardList({
     setStatsIndex(0);
   }, []);
   const [movingNote, setMovingNote] = useState<Note | null>(null);
-  const [bulkMoving, setBulkMoving] = useState(false);
-  const [bulkTagging, setBulkTagging] = useState(false);
+  const [bulkMoving, setBulkMoving] = useState<Note[] | null>(null);
+  const [bulkTagging, setBulkTagging] = useState<Note[] | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
 
   // Refresh the list in place after a write. Falls back to a full page reload
@@ -239,6 +242,7 @@ export function CardList({
 
   const {
     selectedIds,
+    selectedNotes,
     toggleSelected,
     handleCheckboxClick,
     clearSelection,
@@ -251,11 +255,6 @@ export function CardList({
     targetNoteIds,
   } = useNoteSelection(filteredNotes);
 
-  const selectedNotes = useMemo(
-    () => notes.filter((n) => selectedIds.has(n.noteId)),
-    [notes, selectedIds],
-  );
-
   // After a successful move: patch the moved notes' home decks so the list
   // updates in place, and drop them from the selection — they've left the
   // current view.
@@ -267,7 +266,7 @@ export function CardList({
         return next;
       });
       removeFromSelection(moved.map((n) => n.noteId));
-      onCardsMoved?.();
+      onCardsMoved?.(moved, target);
     },
     [removeFromSelection, onCardsMoved],
   );
@@ -287,8 +286,8 @@ export function CardList({
     setDeletingNote,
     deleting,
     handleDelete,
-    bulkDeleteOpen,
-    setBulkDeleteOpen,
+    bulkDeleteNotes,
+    setBulkDeleteNotes,
     bulkDeleting,
     handleBulkDelete,
     forgettingNotes,
@@ -305,6 +304,7 @@ export function CardList({
     noteFlags,
     homeDeck,
     onSuspendChange,
+    onFlagsChanged,
     onMoved: handleNotesMoved,
     refreshAfterChange,
     clearSelection,
@@ -401,9 +401,9 @@ export function CardList({
     !!editingNote ||
     !!deletingNote ||
     !!movingNote ||
-    bulkMoving ||
-    bulkTagging ||
-    bulkDeleteOpen ||
+    bulkMoving !== null ||
+    bulkTagging !== null ||
+    bulkDeleteNotes !== null ||
     forgettingNotes !== null ||
     statsIds !== null ||
     !!editSeq;
@@ -434,19 +434,22 @@ export function CardList({
   const onTagNotes = useCallback(
     (ids: number[]) => {
       replaceSelection(ids);
-      setBulkTagging(true);
+      const targets = new Set(ids);
+      setBulkTagging(filteredNotes.filter((n) => targets.has(n.noteId)));
     },
-    [replaceSelection],
+    [filteredNotes, replaceSelection],
   );
   const onMoveNotes = useCallback(
     (ids: number[]) => {
       replaceSelection(ids);
-      setBulkMoving(true);
+      const targets = new Set(ids);
+      setBulkMoving(filteredNotes.filter((n) => targets.has(n.noteId)));
     },
-    [replaceSelection],
+    [filteredNotes, replaceSelection],
   );
 
   useCardListShortcuts({
+    filteredNotes,
     enabled: !hasDialog,
     searchRef,
     canUndoTags: !!tagUndo,
@@ -475,15 +478,24 @@ export function CardList({
   // parent deck counts every note beneath it, so the badge matches what
   // selecting the chip scopes the list to (and what studying it would review)
   // rather than only the notes filed directly in that deck.
-  const countByDeck = new Map<string, number>();
-  for (const note of notes) {
-    const home = decks[note.noteId] ?? deckName;
-    for (const seg of segmentDecks) {
-      if (isCardInDeck(home, seg)) {
-        countByDeck.set(seg, (countByDeck.get(seg) ?? 0) + 1);
+  const countByDeck = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!subdecks?.length) return counts;
+    for (const note of notes) {
+      let home = decks[note.noteId];
+      while (home && home !== deckName) {
+        counts.set(home, (counts.get(home) ?? 0) + 1);
+        home = deckParent(home);
       }
     }
-  }
+    return counts;
+  }, [subdecks, notes, decks, deckName]);
+
+  const statsNotes = useMemo(() => {
+    if (!statsIds) return [];
+    const byId = new Map(notes.map((note) => [note.noteId, note]));
+    return statsIds.map((id) => byId.get(id)).filter((n): n is Note => !!n);
+  }, [notes, statsIds]);
 
   // When the selected segment(s) hold no notes, hide the search field, count,
   // and "no match" message and show a dedicated empty state instead.
@@ -554,19 +566,13 @@ export function CardList({
               sortMode={sortMode}
               onSortChange={handleSortChange}
               allSelectedSuspended={allSelectedSuspended}
-              onEditSelection={() =>
-                beginEdit(
-                  filteredNotes
-                    .filter((n) => selectedIds.has(n.noteId))
-                    .map((n) => n.noteId),
-                )
-              }
+              onEditSelection={() => beginEdit(selectedNotes.map((n) => n.noteId))}
               onBulkSuspend={handleBulkSuspend}
               onBulkFlag={handleBulkFlag}
-              onBulkMove={() => setBulkMoving(true)}
-              onBulkTag={() => setBulkTagging(true)}
+              onBulkMove={() => setBulkMoving(selectedNotes)}
+              onBulkTag={() => setBulkTagging(selectedNotes)}
               onBulkForget={() => setForgettingNotes(selectedNotes)}
-              onBulkDelete={() => setBulkDeleteOpen(true)}
+              onBulkDelete={() => setBulkDeleteNotes(selectedNotes)}
             />
           )}
 
@@ -585,8 +591,8 @@ export function CardList({
               No notes match &ldquo;{query}&rdquo;.
             </p>
           ) : (
-            <div className="space-y-2">
-              {filteredNotes.map((note) => (
+            <NoteRows notes={filteredNotes}>
+              {(note) => (
                 <NoteRow
                   key={note.noteId}
                   note={note}
@@ -606,8 +612,8 @@ export function CardList({
                   onDragStart={handleRowDragStart}
                   onDragEnd={handleRowDragEnd}
                 />
-              ))}
-            </div>
+              )}
+            </NoteRows>
           )}
         </div>
       </div>
@@ -700,9 +706,6 @@ export function CardList({
           // The notes to page through: a single note when opened from a row,
           // the whole selection when opened with `i`. Drop any that vanished
           // (edited away) and clamp the page so it stays in range.
-          const statsNotes = statsIds
-            .map((id) => notes.find((n) => n.noteId === id))
-            .filter((n): n is Note => !!n);
           if (statsNotes.length === 0) return null;
           const index = Math.min(statsIndex, statsNotes.length - 1);
           return (
@@ -729,11 +732,11 @@ export function CardList({
 
       {bulkMoving && (
         <MoveCardDialog
-          notes={selectedNotes}
+          notes={bulkMoving}
           currentDeck={deckName}
-          onClose={() => setBulkMoving(false)}
+          onClose={() => setBulkMoving(null)}
           onMoved={() => {
-            setBulkMoving(false);
+            setBulkMoving(null);
             clearSelection();
             refreshAfterChange();
           }}
@@ -742,30 +745,30 @@ export function CardList({
 
       {bulkTagging && (
         <BulkTagDialog
-          notes={selectedNotes}
-          onClose={() => setBulkTagging(false)}
+          notes={bulkTagging}
+          onClose={() => setBulkTagging(null)}
           onTagged={(change) => {
             // Tagging leaves the notes in place, so keep the selection — unlike
             // Move/Delete, the user is likely to act on the same set again.
-            setBulkTagging(false);
+            setBulkTagging(null);
             armTagUndo(change);
             refreshAfterChange();
           }}
         />
       )}
 
-      {bulkDeleteOpen && (
+      {bulkDeleteNotes && (
         <ConfirmDialog
           title={
-            selectedNotes.length === 1 ? "Delete Note" : "Delete Notes"
+            bulkDeleteNotes.length === 1 ? "Delete Note" : "Delete Notes"
           }
           message={
-            selectedNotes.length === 1
+            bulkDeleteNotes.length === 1
               ? "Delete the selected note?"
-              : `Delete ${selectedNotes.length} selected notes?`
+              : `Delete ${bulkDeleteNotes.length} selected notes?`
           }
           onConfirm={handleBulkDelete}
-          onCancel={() => setBulkDeleteOpen(false)}
+          onCancel={() => setBulkDeleteNotes(null)}
           loading={bulkDeleting}
         />
       )}

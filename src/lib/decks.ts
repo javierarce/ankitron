@@ -5,7 +5,7 @@
 // real transport and is what pages and components import.
 
 import { ankiFetch } from "./anki-fetch";
-import { renameDeck as renameDeckVia, type DeckRename } from "./deck";
+import { deckIdQueries, isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
 import type { DeckStats } from "./types";
 
 /** Every deck name in the collection (full "::" paths), in Anki's order. */
@@ -20,6 +20,34 @@ export async function fetchDeckNames(): Promise<string[]> {
  */
 export async function createDeck(name: string): Promise<number> {
   return ankiFetch<number>("createDeck", { deck: name });
+}
+
+/** Capture the actual destructive target independently of cached list counts. */
+export async function inspectDeckDeletion(name: string) {
+  const names = await ankiFetch<Record<string, number>>("deckNamesAndIds");
+  const decks = Object.entries(names)
+    .filter(([path]) => isCardInDeck(path, name))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (!Object.hasOwn(names, name) || decks.some(([, id]) => !Number.isSafeInteger(id) || id <= 0)) {
+    throw new Error("Could not verify the deck.");
+  }
+  // Anki interprets even quoted "filtered" and "current" as operators.
+  // did: is exact, so explicitly include every descendant. Bound query
+  // depth on large trees and count notes with cards in several decks once.
+  const ids = new Set<number>();
+  for (const query of deckIdQueries(decks.map(([, id]) => id))) {
+    const batch = await ankiFetch<number[]>("findNotes", { query });
+    if (!Array.isArray(batch) || !batch.every((id) => Number.isSafeInteger(id) && id > 0)) {
+      throw new Error("Could not verify the deck contents.");
+    }
+    for (const id of batch) ids.add(id);
+  }
+  const notes = [...ids];
+  return {
+    noteCount: notes.length,
+    subdeckCount: decks.length - 1,
+    signature: JSON.stringify([decks, notes.sort((a, b) => a - b)]),
+  };
 }
 
 /**
@@ -37,7 +65,8 @@ export async function deleteDecks(
 
 /**
  * Raw getDeckStats for `decks`, keyed by deck id with leaf-only names (see
- * DeckStats). Counts are subtree-inclusive. Most callers want the friendlier
+ * DeckStats). Due counts include subdecks, total_in_deck counts direct cards.
+ * Most callers want the friendlier
  * fetchDueCount/fetchAllDueCounts wrappers in ./anki-fetch instead; this is
  * for call sites that aggregate the stats themselves.
  */

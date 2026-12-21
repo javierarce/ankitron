@@ -2,20 +2,25 @@
 // forms edit; their cards (see ./cards) are the scheduling unit underneath.
 
 import { ankiFetch } from "./anki-fetch";
+import { deckScope } from "./deck";
 import { findCardIds } from "./cards";
 import type { Note } from "./types";
 
 /** Note ids matching an Anki search query. `deck:"X"` matches descendants,
  * so a deck query already spans its subdecks. */
-export async function findNoteIds(query: string): Promise<number[]> {
+export async function findDeckNoteIds(deckName: string, filter?: string): Promise<number[]> {
+  const scope = await deckScope(deckName, ankiFetch);
+  const query = filter ? `${scope} (${filter})` : scope;
   return ankiFetch<number[]>("findNotes", { query });
 }
 
 /** Full notesInfo rows for `noteIds`. Skips the round trip for an empty list
- * — a common case right after findNoteIds — and just returns []. */
+ * — a common case right after findDeckNoteIds — and just returns []. */
 export async function fetchNotes(noteIds: number[]): Promise<Note[]> {
   if (noteIds.length === 0) return [];
-  return ankiFetch<Note[]>("notesInfo", { notes: noteIds });
+  const rows = await ankiFetch<Note[]>("notesInfo", { notes: noteIds });
+  // Anki returns {} for an ID deleted between findNotes and notesInfo.
+  return rows.filter((row) => Number.isSafeInteger(row?.noteId) && row.fields);
 }
 
 /** The payload addNote sends: where the note goes and what it holds. */
@@ -109,4 +114,94 @@ export async function moveNotesToDeck(
   // with ankiFetch-only factories, and Vitest rejects reads of exports a mock
   // factory doesn't define.
   await ankiFetch("reloadCollection").catch(() => {});
+}
+
+// Anki stores NFC text and reuses the spelling of an existing tag. Compare
+// tag membership independently of case, ordering and duplicates.
+function sameTags(a: string[], b: string[]) {
+  const canonical = (tags: string[]) => new Set(
+    tags.flatMap((tag) => tag.split(/\s+/)).filter(Boolean)
+      .map((tag) => tag.normalize().toLowerCase()),
+  );
+  const left = canonical(a);
+  const right = canonical(b);
+  return left.size === right.size && [...left].every((tag) => right.has(tag));
+}
+
+function matchesFields(note: Note, expected: [string, string][]) {
+  return expected.every(([key, value]) => note.fields[key]?.value.normalize() === value.normalize());
+}
+
+async function currentNote(id: number): Promise<Note> {
+  const [note] = await fetchNotes([id]);
+  if (note?.noteId !== id || !note.fields || !Array.isArray(note.tags) ||
+      !Array.isArray(note.cards) || !note.cards.every((card) => Number.isSafeInteger(card) && card > 0)) {
+    throw new Error("Couldn’t read this note from Anki. Refresh the deck.");
+  }
+  return note;
+}
+
+const conflict = "This note changed in Anki. Reopen it before saving.";
+
+// Compare only the values being replaced. AnkiConnect updates individual
+// fields but replaces tags as a set. It has no atomic compare-and-swap.
+export async function saveNoteEdits(
+  original: Note,
+  values: Record<string, string>,
+  tags: string[],
+): Promise<Note | undefined> {
+  const changes = Object.entries(values).filter(([key, value]) =>
+    value !== (original.fields[key]?.value ?? ""));
+  const tagsChanged = !sameTags(original.tags, tags);
+  if (!changes.length && !tagsChanged) return;
+  const live = await currentNote(original.noteId);
+  if (live.modelName !== original.modelName ||
+      changes.some(([key]) => !live.fields[key] || live.fields[key].value !== original.fields[key]?.value) ||
+      (tagsChanged && !sameTags(live.tags, original.tags))) {
+    throw new Error(conflict);
+  }
+  await updateNote({
+    id: original.noteId,
+    ...(changes.length && { fields: Object.fromEntries(changes) }),
+    ...(tagsChanged && { tags }),
+  });
+  // Cloze edits can create cards. Use Anki's actual IDs and timestamp.
+  const saved = await currentNote(original.noteId);
+  if (saved.modelName !== original.modelName ||
+      !matchesFields(saved, changes) ||
+      (tagsChanged && !sameTags(saved.tags, tags))) {
+    throw new Error("Couldn’t verify all edits. Check this note in Anki.");
+  }
+  return saved;
+}
+
+async function checkOriginal(original: Note) {
+  const live = await currentNote(original.noteId);
+  if (live.modelName !== original.modelName || !sameTags(live.tags, original.tags) ||
+      live.mod !== original.mod || JSON.stringify(live.cards) !== JSON.stringify(original.cards) ||
+      Object.keys(live.fields).length !== Object.keys(original.fields).length ||
+      Object.entries(original.fields).some(([key, field]) => live.fields[key]?.value !== field.value)) {
+    throw new Error(conflict);
+  }
+}
+
+export async function replaceNote(original: Note, replacement: NewNote): Promise<Note> {
+  await checkOriginal(original);
+  const id = await addNote(replacement);
+  try {
+    if (!Number.isSafeInteger(id) || id <= 0 || id === original.noteId) throw new Error();
+    const saved = await currentNote(id);
+    if (saved.modelName !== replacement.modelName || !saved.cards?.length ||
+        !sameTags(saved.tags, replacement.tags) ||
+        !matchesFields(saved, Object.entries(replacement.fields))) {
+      throw new Error();
+    }
+    const decks = await ankiFetch<Record<string, number[]>>("getDecks", { cards: saved.cards });
+    if (!saved.cards.every((card) => decks[replacement.deckName]?.includes(card))) throw new Error();
+    await checkOriginal(original);
+    await deleteNotes([original.noteId]);
+    return saved;
+  } catch {
+    throw new Error("Conversion incomplete. A replacement may exist alongside the original. Check both notes in Anki before retrying.");
+  }
 }

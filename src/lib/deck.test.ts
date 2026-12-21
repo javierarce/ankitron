@@ -9,6 +9,7 @@ import {
   deckDepth,
   deckLeaf,
   deckParent,
+  deckQuery,
   formatDeckPath,
   isCardInDeck,
   isDescendantDeck,
@@ -232,6 +233,7 @@ describe("renameDeck", () => {
     decks: string[];
     cardsByDeck?: Record<string, number[]>;
     configByDeck?: Record<string, number>;
+    afterMove?: (cards: Map<number, string>, decks: Set<string>) => void;
   }) {
     const decks = new Set(opts.decks);
     const cardDeck = new Map<number, string>();
@@ -242,13 +244,6 @@ describe("renameDeck", () => {
       Object.entries(opts.configByDeck ?? {}),
     );
     const calls: { action: string; params?: Record<string, unknown> }[] = [];
-
-    const cardsIn = (deck: string, directOnly: boolean) =>
-      [...cardDeck.entries()]
-        .filter(([, d]) =>
-          directOnly ? d === deck : d === deck || d.startsWith(deck + "::"),
-        )
-        .map(([id]) => id);
 
     const fetch = vi.fn(
       async (action: string, params?: Record<string, unknown>) => {
@@ -261,19 +256,31 @@ describe("renameDeck", () => {
           case "setDeckConfigId":
             for (const d of params!.decks as string[])
               config.set(d, params!.configId as number);
-            return null;
+            return true;
           case "createDeck":
             decks.add(params!.deck as string);
-            return 1;
+            return [...decks].indexOf(params!.deck as string) + 1;
           case "findCards": {
-            const query = params!.query as string;
-            const directOnly = /-deck:"[^"]+::\*"/.test(query);
-            const deck = /deck:"([^"]+)"/.exec(query)![1];
-            return cardsIn(deck, directOnly);
+            const names = (params!.query as string).split(" OR ")
+              .map((term) => [...decks][Number(term.slice(4)) - 1]);
+            return [...cardDeck].filter(([, d]) => names.includes(d)).map(([cid]) => cid);
           }
+          case "getDecks": {
+            const groups: Record<string, number[]> = {};
+            for (const id of params!.cards as number[]) {
+              const name = cardDeck.get(id);
+              if (name) (groups[name] ??= []).push(id);
+            }
+            return groups;
+          }
+          case "getDeckStats":
+            return Object.fromEntries([...decks].map((name, i) => [
+              i + 1, { total_in_deck: [...cardDeck.values()].filter((d) => d === name).length },
+            ]));
           case "changeDeck":
             for (const id of params!.cards as number[])
               cardDeck.set(id, params!.deck as string);
+            opts.afterMove?.(cardDeck, decks);
             return null;
           case "deleteDecks": {
             if (params!.cardsToo !== true)
@@ -291,11 +298,100 @@ describe("renameDeck", () => {
       },
     );
     return {
-      fetch: fetch as never,
+      fetch: fetch as Parameters<typeof renameDeck>[2],
       calls,
       state: { decks, cardDeck, config },
     };
   }
+
+  it("escapes literal names for non-destructive subtree searches", () => {
+    expect(deckQuery('Q" "q::A_B*\\C')).toBe(String.raw`deck:"Q\" \"q::A\_B\*\\C"`);
+  });
+
+  it.each([{ remaining: [] }, { remaining: [22] }])("rechecks a hidden Default before deletion (%j)", async ({ remaining }) => {
+    const fake = fakeAnki({ decks: ["Default", "Other"], cardsByDeck: { Default: [10] } });
+    let checked = false;
+    const fetch: typeof fake.fetch = async <T,>(action: string, params?: Record<string, unknown>) => {
+      if (checked && action === "getDeckStats") return {} as T;
+      if (checked && action === "findCards") return remaining as T;
+      if (action === "changeDeck") checked = true;
+      return fake.fetch<T>(action, params);
+    };
+    const result = renameDeck("Default", "Moved", fetch);
+    if (remaining.length) await expect(result).rejects.toThrow(/empty/);
+    else await expect(result).resolves.toEqual([{ from: "Default", to: "Moved" }]);
+    expect(fake.calls.some((c) => c.action === "deleteDecks")).toBe(!remaining.length);
+  });
+
+  it("uses deck IDs for quoted and wildcard paths and preserves unrelated cards", async () => {
+    const { fetch, state, calls } = fakeAnki({
+      decks: ["Star*", 'Star*::Q" "q', "Starling"],
+      cardsByDeck: { "Star*": [1], 'Star*::Q" "q': [2], Starling: [3] },
+    });
+    await renameDeck("Star*", "New", fetch);
+    expect([...state.cardDeck.values()]).toEqual(["New", 'New::Q" "q', "Starling"]);
+    expect(calls.filter((c) => c.action === "findCards").map((c) => c.params?.query))
+      .toEqual(["did:1", "did:2", "did:1 OR did:2"]);
+  });
+
+  it("keeps a subtree when a new filtered card is missing from scheduler totals", async () => {
+    const fake = fakeAnki({
+      decks: ["Default", "Home", "Home::Child"],
+      cardsByDeck: { Home: [10] },
+    });
+    let moved = false;
+    const fetch: typeof fake.fetch = async <T,>(action: string, params?: Record<string, unknown>) => {
+      if (action === "changeDeck") moved = true;
+      if (moved && action === "findCards" && params?.query === "did:2 OR did:3") {
+        return [99] as T;
+      }
+      return fake.fetch<T>(action, params);
+    };
+    await expect(renameDeck("Home", "New", fetch)).rejects.toThrow(/empty/);
+    expect(fake.calls.some((c) => c.action === "deleteDecks")).toBe(false);
+  });
+
+  it.each(["stray card", "wrong destination", "new child"])(
+    "keeps the original if verification finds a %s", async (failure) => {
+      const { fetch, state, calls } = fakeAnki({
+        decks: ["Original", "Other"],
+        cardsByDeck: { Original: [1] },
+        afterMove(cards, decks) {
+          if (failure === "stray card") cards.set(2, "Original");
+          if (failure === "wrong destination") cards.set(1, "Other");
+          if (failure === "new child") decks.add("Original::Child");
+        },
+      });
+      await expect(renameDeck("Original", "New", fetch)).rejects.toThrow();
+      expect(state.decks.has("Original")).toBe(true);
+      expect(calls.some((c) => c.action === "deleteDecks")).toBe(false);
+    },
+  );
+
+  it.each(["wrong count", "reused ID", "preset failure", "foreign card", "missing final count"])(
+    "never deletes the source after a %s", async (failure) => {
+      const { fetch, calls } = fakeAnki({
+        decks: ["Default", "Original", "Other"],
+        cardsByDeck: { Original: [1], Other: [2] },
+      });
+      let reads = 0;
+      const transport: Parameters<typeof renameDeck>[2] = async <T,>(
+        action: string, params?: Record<string, unknown>,
+      ) => {
+        if (action === "getDeckStats" && ++reads === 2 && failure === "missing final count") return {} as T;
+        if (action === "findCards" && failure === "wrong count") return [] as T;
+        if (action === "findCards" && failure === "foreign card") return [2] as T;
+        if (action === "createDeck" && failure === "reused ID") return 2 as T;
+        if (action === "setDeckConfigId" && failure === "preset failure") return false as T;
+        return fetch<T>(action, params);
+      };
+      await expect(renameDeck("Original", "New", transport)).rejects.toThrow();
+      expect(calls.some((c) => c.action === "deleteDecks")).toBe(false);
+      if (failure !== "missing final count") {
+        expect(calls.some((c) => c.action === "changeDeck")).toBe(false);
+      }
+    },
+  );
 
   it("recreates the deck, moves its cards, carries config, and deletes the original", async () => {
     const { fetch, calls, state } = fakeAnki({

@@ -1,86 +1,85 @@
 import { useEffect, useState } from "react";
-import { ConfirmDialog } from "./confirm-dialog";
-import { fetchNoteCount } from "@/lib/anki-fetch";
-import { deckDeleteMessage, formatDeckPath, isDefaultDeck } from "@/lib/deck";
-import { deleteDecks } from "@/lib/decks";
+import { ModalDialog } from "./modal-dialog";
+import { canDeleteDeck, deckDeleteMessage, isDefaultDeck } from "@/lib/deck";
+import { deleteDecks, inspectDeckDeletion } from "@/lib/decks";
 
 interface DeleteDeckDialogProps {
   deckName: string;
-  /**
-   * Notes removed by the delete (deck + subdecks), shown in the warning. May be
-   * undefined when the caller hasn't loaded counts yet — the Decks page fetches
-   * them off its critical path, so the dialog can open first. In that case the
-   * dialog counts on demand rather than warning "removes 0 notes" for a deck
-   * that actually has notes.
-   */
-  noteCount?: number;
-  /** Subdecks removed alongside it, shown in the warning. */
-  subdeckCount: number;
   onCancel: () => void;
-  /** Called after the deck is deleted from Anki (e.g. to navigate or refresh). */
   onDeleted: () => void;
 }
 
-/**
- * The single confirm-and-delete-a-deck flow. Every place that deletes a deck
- * renders this so the wording, the destructive `deleteDecks` call, and the
- * busy/retry handling stay identical instead of being re-implemented per page.
- */
+type Target = Awaited<ReturnType<typeof inspectDeckDeletion>>;
+
 export function DeleteDeckDialog({
   deckName,
-  noteCount,
-  subdeckCount,
   onCancel,
   onDeleted,
 }: DeleteDeckDialogProps) {
+  const [target, setTarget] = useState<Target | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [attempt, setAttempt] = useState(0);
   const [deleting, setDeleting] = useState(false);
-  // When the caller didn't pass a count, fetch it on demand so the warning never
-  // understates how much is being destroyed.
-  const [fetchedCount, setFetchedCount] = useState<number | undefined>(
-    undefined,
-  );
+  const isDefault = isDefaultDeck(deckName);
 
   useEffect(() => {
-    if (noteCount !== undefined) return;
     let cancelled = false;
-    fetchNoteCount(deckName).then((count) => {
-      if (!cancelled) setFetchedCount(count);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [deckName, noteCount]);
-
-  const isDefault = isDefaultDeck(deckName);
-  const count = noteCount ?? fetchedCount;
-  // While the on-demand count is in flight, warn without asserting a number
-  // rather than flashing a misleading "0 notes".
-  const message =
-    count === undefined
-      ? isDefault
-        ? "The Default deck cannot be deleted, but this will permanently remove all of its notes. This action cannot be undone."
-        : `Permanently delete “${formatDeckPath(deckName)}” and everything in it? This cannot be undone.`
-      : deckDeleteMessage(deckName, count, subdeckCount);
+    inspectDeckDeletion(deckName)
+      .then((value) => {
+        if (!cancelled) setTarget(value);
+      })
+      .catch(() => {
+        if (!cancelled) setError("Couldn’t verify the deck and its notes.");
+      });
+    return () => { cancelled = true; };
+  }, [deckName, attempt]);
 
   async function handleDelete() {
+    if (!target || deleting || !canDeleteDeck(deckName, target.noteCount)) return;
     setDeleting(true);
     try {
+      const current = await inspectDeckDeletion(deckName);
+      if (current.signature !== target.signature) {
+        setTarget(current);
+        setError("The deck changed. Review the updated details before confirming.");
+        return;
+      }
       await deleteDecks([deckName], { cardsToo: true });
       onDeleted();
     } catch {
-      // Leave the dialog open so the user can retry.
+      // The write may have reached Anki. Retry only the inspection.
+      setTarget(null);
+      setError("Couldn’t confirm deletion. Check the deck again before continuing.");
+    } finally {
       setDeleting(false);
     }
   }
 
   return (
-    <ConfirmDialog
+    <ModalDialog
       title={isDefault ? "Empty Default Deck" : "Delete Deck"}
-      message={message}
-      confirmLabel={isDefault ? "Remove Notes" : "Delete"}
-      onConfirm={handleDelete}
-      onCancel={onCancel}
-      loading={deleting}
-    />
+      width="sm"
+      busy={deleting}
+      onClose={onCancel}
+      footer={{
+        confirmLabel: isDefault ? "Remove Notes" : "Delete",
+        busyLabel: "Deleting…",
+        confirmDanger: true,
+        confirmDisabled: !target || !canDeleteDeck(deckName, target.noteCount),
+        onConfirm: handleDelete,
+      }}
+    >
+      <div className="space-y-2 text-sm text-foreground/70">
+        {target && <p>{deckDeleteMessage(deckName, target.noteCount, target.subdeckCount)}</p>}
+        {!target && !error && <p>Checking deck contents…</p>}
+        {error && <p role="alert" className="text-red-500">{error}</p>}
+        {!target && error && (
+          <button className="underline" onClick={() => {
+            setError(null);
+            setAttempt((n) => n + 1);
+          }}>Retry</button>
+        )}
+      </div>
+    </ModalDialog>
   );
 }

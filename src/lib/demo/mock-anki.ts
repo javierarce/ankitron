@@ -57,7 +57,10 @@ const questionHtml = (n: DemoNote) => `<div class="card">${n.front}</div>`;
 const answerHtml = (n: DemoNote) =>
   `${questionHtml(n)}<hr id="answer"><div class="card">${n.back}</div>`;
 
-const fieldsOf = (n: DemoNote) => ({
+const fieldsOf = (n: DemoNote) => n.modelName.startsWith("Cloze") ? ({
+  Text: { value: n.front, order: 0 },
+  "Back Extra": { value: n.back, order: 1 },
+}) : ({
   Front: { value: n.front, order: 0 },
   Back: { value: n.back, order: 1 },
 });
@@ -390,7 +393,8 @@ function demoForecastIds(query: string): number[] | null {
   if (!match) return null;
 
   const dayOffset = Number(match[1]);
-  const deck = query.match(/deck:"([^"]+)"/)?.[1];
+  const deck = query.match(/deck:"((?:\\.|[^"\\])*)"/)?.[1]
+    .replace(/\\([\\"*_])/g, "$1");
   // Day 0 carries the overdue backlog too, so it's the heaviest of the month.
   const base =
     dayOffset <= 0
@@ -398,9 +402,10 @@ function demoForecastIds(query: string): number[] | null {
       : 7 + ((dayOffset * 11) % 16);
   // Scale a deck-scoped query by that deck's share, so per-deck forecasts add
   // up to roughly the collection's.
-  const share = deck
-    ? notesInSubtree(deck).length / Math.max(1, NOTES.length)
-    : 1;
+  const ids = new Set(Array.from(query.matchAll(/did:(\d+)/g), (match) => Number(match[1])));
+  const selected = deck ? notesInSubtree(deck) : ids.size
+    ? NOTES.filter((note) => ids.has(deckId(note.deckName))) : NOTES;
+  const share = selected.length / Math.max(1, NOTES.length);
 
   const count = Math.round(base * share);
   return Array.from(
@@ -428,6 +433,7 @@ const cardInfo = (cardId: number) => {
     deckName: n.deckName,
     modelName: n.modelName,
     fields: fieldsOf(n),
+    flags: n.flag,
     question: questionHtml(n),
     answer: answerHtml(n),
     ...demoSchedule(n),
@@ -448,7 +454,7 @@ const review = {
   // Notes graded this session, with their pre-grade state, so undo can restore
   // them. Grading marks a note "done" (dropping it from due counts), which is
   // how a finished deck disappears from the home page — just like the real app.
-  graded: [] as { noteId: number; prevState: DemoNote["state"] }[],
+  graded: [] as { noteId: number; prevState: DemoNote["state"]; rows: CardReview[] }[],
 };
 
 const buildQueue = (root: string) =>
@@ -499,13 +505,21 @@ const MUTATING = new Set([
   "storeMediaFile",
 ]);
 
+function changesDemoState(action: string, params?: Record<string, unknown>): boolean {
+  if (MUTATING.has(action)) return true;
+  return action === "multi" && Array.isArray(params?.actions) &&
+    params.actions.some((item) => item && changesDemoState(item.action, item.params));
+}
+
+let preset: Record<string, unknown> = { id: 1, name: "Default" };
+
 export async function mockAnki(
   action: string,
   params: Record<string, unknown> = {},
 ): Promise<unknown> {
   await wait(action.startsWith("gui") ? 40 : 90);
   const result = await handleAction(action, params);
-  if (MUTATING.has(action)) persistDemoState();
+  if (changesDemoState(action, params)) persistDemoState();
   return result;
 }
 
@@ -531,7 +545,7 @@ async function handleAction(
           new_count: due.filter((n) => n.state === "new").length,
           learn_count: due.filter((n) => n.state === "learn").length,
           review_count: due.filter((n) => n.state === "review").length,
-          total_in_deck: notesInSubtree(name).length,
+          total_in_deck: NOTES.filter((n) => n.deckName === name).length,
         };
       }
       return out;
@@ -557,6 +571,11 @@ async function handleAction(
     }
 
     case "findNotes": {
+      const query = params.query as string;
+      if (/^did:\d+(?: OR did:\d+)*$/.test(query)) {
+        const ids = new Set(query.split(" OR ").map((term) => Number(term.slice(4))));
+        return NOTES.filter((n) => ids.has(deckId(n.deckName))).map((n) => n.noteId);
+      }
       // Evaluate the query so operator searches (tag:, is:, note:, negation, …)
       // actually filter. A plain `deck:"X"` still returns the whole subtree,
       // suspended notes included — the deck detail list marks them, not hides
@@ -595,9 +614,10 @@ async function handleAction(
       // (see demoForecastIds); everything else goes to the query evaluator.
       const forecast = demoForecastIds(query);
       if (forecast) return forecast;
-      // The evaluator honours the `-deck:"X::*"` exclusion a rename uses to
-      // grab only a deck's OWN cards, without which moving a deck with subdecks
-      // would flatten them.
+      if (/^did:\d+(?: -deck:filtered)?$/.test(query)) {
+        const id = parseInt(query.slice(4), 10);
+        return NOTES.filter((n) => deckId(n.deckName) === id).map((n) => cardIdOf(n.noteId));
+      }
       return notesMatchingSearch(NOTES, query).map((n) => cardIdOf(n.noteId));
     }
 
@@ -618,7 +638,8 @@ async function handleAction(
       const out: Record<string, CardReview[]> = {};
       for (const cardId of ids) {
         const n = findNote(noteIdOfCard(cardId));
-        out[String(cardId)] = n ? demoReviews(n) : [];
+        const grade = review.graded.find((g) => g.noteId === n?.noteId);
+        out[String(cardId)] = grade?.rows ?? (n ? demoReviews(n) : []);
       }
       return out;
     }
@@ -648,6 +669,7 @@ async function handleAction(
     // --- Reviewer protocol ---------------------------------------------------
     case "guiDeckReview": {
       const name = params.name as string;
+      if (!deckId(name)) return false;
       // Re-entering the same deck mid-session preserves progress: the queue and
       // pointer already reflect every grade/suspend/undo done so far, so we just
       // clear the shown-answer flag. A different deck (session start, or the
@@ -662,13 +684,17 @@ async function handleAction(
       return true;
     }
 
+    case "guiReviewActive":
+      return guiCurrentCard() !== null;
+
     case "guiCurrentCard":
       return guiCurrentCard();
 
     case "guiStartCardTimer":
-      return true;
+      return guiCurrentCard() !== null;
 
     case "guiShowAnswer":
+      if (!guiCurrentCard()) return false;
       review.answerShown = true;
       return true;
 
@@ -677,10 +703,14 @@ async function handleAction(
       // finished deck drops off the home page. Record the prior state for undo.
       // We don't requeue "Fail" so a demo session always reaches completion.
       const graded = findNote(noteIdOfCard(review.queue[review.idx]));
-      if (graded) {
-        review.graded.push({ noteId: graded.noteId, prevState: graded.state });
-        graded.state = "done";
-      }
+      if (!graded || !review.answerShown) return false;
+      const rows = demoReviews(graded);
+      rows.push({
+        id: Date.now(), ease: params.ease as Ease, usn: -1, ivl: 1,
+        lastIvl: 0, factor: 2500, time: 1000, type: 0,
+      });
+      review.graded.push({ noteId: graded.noteId, prevState: graded.state, rows });
+      graded.state = "done";
       review.idx += 1;
       review.answerShown = false;
       return true;
@@ -697,6 +727,7 @@ async function handleAction(
       return true;
 
     case "reloadCollection":
+      review.deck = null;
       return null;
 
     case "suspend": {
@@ -746,7 +777,7 @@ async function handleAction(
       keys.forEach((key, i) => {
         if (n && key === "flags") n.flag = Number(newValues[i]) || 0;
       });
-      return keys.map(() => true);
+      return n ? [true] : [[false, "Card was not found"]];
     }
 
     case "sync":
@@ -760,10 +791,11 @@ async function handleAction(
       const n = addDemoNote(
         (p.deckName as string) || "Spanish::Vocabulary",
         fields.Front ?? fields.Text ?? "New card",
-        fields.Back ?? "",
+        fields.Back ?? fields["Back Extra"] ?? "",
         "new",
         (p.tags as string[]) ?? [],
       );
+      if (typeof p.modelName === "string") n.modelName = p.modelName;
       // If a session is open on a deck that contains the new card, let it join
       // the queue so "Add note" mid-study behaves like the real app.
       if (review.deck && isCardInDeck(n.deckName, review.deck)) {
@@ -779,6 +811,8 @@ async function handleAction(
         const fields = (p.fields as Record<string, string>) ?? {};
         if (fields.Front != null) n.front = fields.Front;
         if (fields.Back != null) n.back = fields.Back;
+        if (fields.Text != null) n.front = fields.Text;
+        if (fields["Back Extra"] != null) n.back = fields["Back Extra"];
       }
       return null;
     }
@@ -792,6 +826,8 @@ async function handleAction(
         const fields = (p.fields as Record<string, string>) ?? {};
         if (fields.Front != null) n.front = fields.Front;
         if (fields.Back != null) n.back = fields.Back;
+        if (fields.Text != null) n.front = fields.Text;
+        if (fields["Back Extra"] != null) n.back = fields["Back Extra"];
         if (Array.isArray(p.tags)) n.tags = [...new Set(p.tags as string[])];
       }
       return null;
@@ -838,7 +874,7 @@ async function handleAction(
       ensureDeck(params.deck as string);
       return deckId(params.deck as string) || 999;
     case "getDeckConfig":
-      return { id: 1, name: "Default" };
+      return { ...preset };
 
     // --- Secondary flows (settings, media, model templates). The demo doesn't
     // showcase these, but stubbing them keeps the app from ever hitting the
@@ -846,9 +882,12 @@ async function handleAction(
     // action the app can call is accounted for here on purpose. ---
     case "createModel":
     case "updateModelTemplates":
-    case "saveDeckConfig":
-    case "setDeckConfigId":
       return null;
+    case "saveDeckConfig":
+      preset = { ...params.config as Record<string, unknown> };
+      return true;
+    case "setDeckConfigId":
+      return true;
 
     case "deleteDecks": {
       // Remove each named deck and its subtree from the registry. renameDeck

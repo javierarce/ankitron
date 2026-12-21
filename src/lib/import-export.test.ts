@@ -5,6 +5,8 @@ import {
   flattenFields,
   importDeck,
   isExportedDeck,
+  validateExportedDeck,
+  retryStaleNotes,
   resolveTargetDeck,
   sanitizeFilename,
   summarizeImport,
@@ -194,7 +196,7 @@ describe("summarizeImport", () => {
     updated: 0,
     added: 0,
     skipped: 0,
-    staleSkipped: 0,
+    stale: [],
     errors: [],
     ...over,
   });
@@ -248,6 +250,24 @@ describe("isExportedDeck", () => {
   it("rejects missing deckName or notes", () => {
     expect(isExportedDeck({ notes: [] })).toBe(false);
     expect(isExportedDeck({ deckName: "D" })).toBe(false);
+  });
+
+  it.each([
+    { fields: [] }, { fields: { Back: 23 } }, { tags: [null] },
+    { deck: 42 }, { cardDecks: ["D", false] }, { deck: "D", cardDecks: ["E"] },
+    { noteId: -1 }, { noteId: 1.1 }, { mod: "yesterday" }, { modelName: " " },
+  ])("rejects invalid fields before preview: %o", (overrides) => {
+    const row = { ...valid.notes[0], ...overrides };
+    expect(isExportedDeck({ ...valid, notes: [row] })).toBe(false);
+  });
+
+  it("identifies the offending row and field and permits legacy files", () => {
+    const row = { ...valid.notes[0], noteId: 3 };
+    expect(isExportedDeck({ deckName: "D", notes: [row] })).toBe(true);
+    expect(() => validateExportedDeck({ ...valid, notes: [row, row] }))
+      .toThrow(/Note 2.*noteId/);
+    expect(() => validateExportedDeck({ ...valid, notes: [{ ...row, fields: { Back: 23 } }] }))
+      .toThrow(/Note 1.*fields.Back/);
   });
 
   it("rejects malformed note entries", () => {
@@ -356,11 +376,74 @@ function makeDeps(
 } {
   const ankiFetch = vi.fn(
     async (action: string, params?: Record<string, unknown>) =>
-      handler ? handler(action, params) : null,
+      handler?.(action, params) ?? (action === "getDecks" ? { D: params?.cards } : null),
   );
   const ensureClozeTypedModel = vi.fn(async () => {});
   return { ankiFetch, ensureClozeTypedModel } as never;
 }
+
+function liveNote(noteId: number): Note {
+  return {
+    noteId, modelName: "Basic", cards: [noteId * 10], mod: 10, tags: [],
+    fields: { Front: { value: "Q", order: 0 }, Back: { value: "A", order: 1 } },
+  };
+}
+
+describe("import safety", () => {
+  const note = { noteId: 5, modelName: "Basic", fields: { Front: "new" }, tags: ["x"] };
+  it.each([
+    { groups: { Different: [50, 51] } },
+    { groups: { D: [50], Different: [51] } },
+    { groups: { D: [50] } },
+    { groups: { D: [50, 51] }, modelName: "Cloze" },
+    { groups: { D: [50, 51] }, fields: { Unknown: "value" } },
+  ])("refuses a conflicting update: %o", async ({ groups, ...changes }) => {
+    const deps = makeDeps((action) => {
+      if (action === "notesInfo") return [{ ...liveNote(5), cards: [50, 51] }];
+      if (action === "getDecks") return groups;
+    });
+    const result = await importDeck("D", {
+      deckName: "D", notes: [{ ...note, mod: 10, ...changes }],
+    }, deps);
+    expect(result.errors).toHaveLength(1);
+    expect(result.stale).toEqual([]);
+    expect(deps.ankiFetch.mock.calls.every(([action]) =>
+      ["notesInfo", "getDecks"].includes(action))).toBe(true);
+  });
+
+  it.each(["edited", "moved", "deleted", "unchanged"])(
+    "rechecks only the unversioned note on retry (%s)", async (change) => {
+      let retry = false;
+      const deps = makeDeps((action, params) => {
+        if (action === "notesInfo") {
+          const ids = params?.notes as number[];
+          if (retry && change === "deleted") return [{}];
+          const notes = ids.map(liveNote);
+          if (retry && change === "edited") notes[0].fields.Front.value = "same second edit";
+          return notes;
+        }
+        if (action === "getDecks") {
+          return { [retry && change === "moved" ? "Other" : "D::Sub"]: params?.cards };
+        }
+        if (action === "addNote") return 7;
+      });
+      const first = await importDeck("D", { deckName: "D", notes: [
+        note, { ...note, noteId: 6, mod: 10 }, { ...note, noteId: undefined },
+      ] }, deps);
+      expect(first).toMatchObject({ updated: 1, added: 1, errors: [] });
+      expect(first.stale).toHaveLength(1);
+      retry = true;
+      deps.ankiFetch.mockClear();
+      const last = await retryStaleNotes("D", first, deps);
+      const success = change === "unchanged";
+      expect(last).toMatchObject({ updated: success ? 2 : 1, added: 1, stale: [] });
+      expect(last.errors).toHaveLength(success ? 0 : 1);
+      expect(deps.ankiFetch.mock.calls.filter(([a]) => a === "notesInfo"))
+        .toEqual([["notesInfo", { notes: [5] }]]);
+      expect(deps.ankiFetch.mock.calls.map(([a]) => a)).not.toContain("addNote");
+    },
+  );
+});
 
 describe("importDeck", () => {
   it("adds a new note when noteId is missing", async () => {
@@ -377,7 +460,7 @@ describe("importDeck", () => {
       updated: 0,
       added: 1,
       skipped: 0,
-      staleSkipped: 0,
+      stale: [],
       errors: [],
     });
     expect(deps.ankiFetch).toHaveBeenCalledWith("addNote", {
@@ -457,7 +540,7 @@ describe("importDeck", () => {
         return [
           {
             noteId: 5,
-            modelName: "Basic",
+            modelName: "Basic", cards: [50], mod: 10,
             fields: {
               Front: { value: "old-q", order: 0 },
               Back: { value: "old-a", order: 1 },
@@ -478,6 +561,7 @@ describe("importDeck", () => {
           modelName: "Basic",
           fields: { Front: "new-q", Back: "new-a" },
           tags: ["new1"],
+          mod: 10,
         },
       ],
     };
@@ -499,7 +583,7 @@ describe("importDeck", () => {
   it("preserves Anki-managed tags (e.g. leech) on re-import", async () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo") {
-        return [{ noteId: 5, modelName: "Basic", fields: {}, tags: ["leech"] }];
+        return [{ ...liveNote(5), tags: ["leech"] }];
       }
       return null;
     });
@@ -513,6 +597,7 @@ describe("importDeck", () => {
           modelName: "Basic",
           fields: { Front: "q", Back: "a" },
           tags: ["vocab"],
+          mod: 10,
         },
       ],
     };
@@ -529,7 +614,7 @@ describe("importDeck", () => {
   it("does not re-add tags that already exist on the note", async () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo")
-        return [{ noteId: 5, modelName: "Basic", fields: {}, tags: ["t"] }];
+        return [{ ...liveNote(5), tags: ["t"] }];
       return null;
     });
 
@@ -537,7 +622,7 @@ describe("importDeck", () => {
       deckName: "D",
       exportedAt: "x",
       notes: [
-        { noteId: 5, modelName: "Basic", fields: { Front: "q" }, tags: ["t"] },
+        { noteId: 5, mod: 10, modelName: "Basic", fields: { Front: "q" }, tags: ["t"] },
       ],
     };
     await importDeck("D", parsed, deps);
@@ -550,7 +635,7 @@ describe("importDeck", () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo") {
         return [
-          { noteId: 5, modelName: "Basic", fields: {}, tags: [], mod: 2000 },
+          { ...liveNote(5), mod: 2000 },
         ];
       }
       return null;
@@ -574,18 +659,18 @@ describe("importDeck", () => {
       updated: 0,
       added: 0,
       skipped: 0,
-      staleSkipped: 1,
+      stale: [expect.objectContaining({ note: parsed.notes[0] })],
     });
     const calls = deps.ankiFetch.mock.calls.map((c) => c[0]);
     expect(calls).not.toContain("updateNoteFields");
     expect(calls).not.toContain("addTags");
   });
 
-  it("overwrites a stale note when overwriteStale is set", async () => {
+  it("overwrites a stale note only after confirmation", async () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo") {
         return [
-          { noteId: 5, modelName: "Basic", fields: {}, tags: [], mod: 2000 },
+          { ...liveNote(5), mod: 2000 },
         ];
       }
       return null;
@@ -604,10 +689,9 @@ describe("importDeck", () => {
         },
       ],
     };
-    const result = await importDeck("D", parsed, deps, {
-      overwriteStale: true,
-    });
-    expect(result).toMatchObject({ updated: 1, skipped: 0, staleSkipped: 0 });
+    const initial = await importDeck("D", parsed, deps);
+    const result = await retryStaleNotes("D", initial, deps);
+    expect(result).toMatchObject({ updated: 1, skipped: 0, stale: [] });
     expect(deps.ankiFetch).toHaveBeenCalledWith("updateNoteFields", {
       note: { id: 5, fields: { Front: "stale" } },
     });
@@ -617,7 +701,7 @@ describe("importDeck", () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo") {
         return [
-          { noteId: 5, modelName: "Basic", fields: {}, tags: [], mod: 1000 },
+          { ...liveNote(5), mod: 1000 },
         ];
       }
       return null;
@@ -646,7 +730,7 @@ describe("importDeck", () => {
   it("skips addTags when the imported note has no tags", async () => {
     const deps = makeDeps((action) => {
       if (action === "notesInfo")
-        return [{ noteId: 5, modelName: "Basic", fields: {}, tags: [] }];
+        return [liveNote(5)];
       return null;
     });
 
@@ -659,6 +743,7 @@ describe("importDeck", () => {
           modelName: "Basic",
           fields: { Front: "q", Back: "a" },
           tags: [],
+          mod: 10,
         },
       ],
     };
@@ -911,7 +996,7 @@ describe("importDeck", () => {
       updated: 0,
       added: 0,
       skipped: 0,
-      staleSkipped: 0,
+      stale: [],
       errors: [],
     });
     expect(deps.ankiFetch).not.toHaveBeenCalled();
@@ -928,12 +1013,12 @@ describe("importDeck", () => {
         // Batched existence check: 1 exists, 2 doesn't (empty object).
         if (ids.length === 2 && ids[0] === 1 && ids[1] === 2) {
           return [
-            { noteId: 1, modelName: "Basic", fields: {}, tags: [] },
+            liveNote(1),
             {},
           ];
         }
         // Per-note tag fetch for the update path.
-        return [{ noteId: 1, modelName: "Basic", fields: {}, tags: [] }];
+        return [liveNote(1)];
       }
       if (action === "addNote") return Math.floor(Math.random() * 1000) + 10;
       return null;
@@ -943,8 +1028,8 @@ describe("importDeck", () => {
       deckName: "D",
       exportedAt: "x",
       notes: [
-        { noteId: 1, modelName: "Basic", fields: { Front: "a" }, tags: [] },
-        { noteId: 2, modelName: "Basic", fields: { Front: "b" }, tags: [] },
+        { noteId: 1, mod: 10, modelName: "Basic", fields: { Front: "a" }, tags: [] },
+        { noteId: 2, mod: 10, modelName: "Basic", fields: { Front: "b" }, tags: [] },
         { modelName: "Basic", fields: { Front: "c" }, tags: [] },
       ],
     };
@@ -963,12 +1048,7 @@ describe("importDeck", () => {
       if (action === "notesInfo") {
         const ids = (params as { notes: number[] }).notes;
         // Both ids exist
-        return ids.map((id) => ({
-          noteId: id,
-          modelName: "Basic",
-          fields: {},
-          tags: [],
-        }));
+        return ids.map(liveNote);
       }
       return null;
     });
@@ -977,8 +1057,8 @@ describe("importDeck", () => {
       deckName: "D",
       exportedAt: "x",
       notes: [
-        { noteId: 1, modelName: "Basic", fields: { Front: "a" }, tags: [] },
-        { noteId: 2, modelName: "Basic", fields: { Front: "b" }, tags: [] },
+        { noteId: 1, mod: 10, modelName: "Basic", fields: { Front: "a" }, tags: [] },
+        { noteId: 2, mod: 10, modelName: "Basic", fields: { Front: "b" }, tags: [] },
       ],
     };
     await importDeck("D", parsed, deps);

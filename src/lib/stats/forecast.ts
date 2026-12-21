@@ -10,7 +10,8 @@
 // arrival is governed by the deck's daily new limit rather than a due date.
 // Label the chart "reviews due" so this doesn't read as a bug.
 
-import { ankiMulti } from "../anki-fetch";
+import { deckQuery, deckScope } from "../deck";
+import { ankiFetch, ankiMulti } from "../anki-fetch";
 import { isGraded, REVLOG_TYPE, type RevlogEntry } from "./revlog";
 
 /**
@@ -64,7 +65,7 @@ export function forecastQuery(dayOffset: number, deckName?: string): string {
   // user actually faces when they open the app — not a separate number they
   // have to add on themselves.
   const due = dayOffset === 0 ? "prop:due<=0" : `prop:due=${dayOffset}`;
-  const scope = deckName ? `deck:"${deckName}" ` : "";
+  const scope = deckName ? `${deckQuery(deckName)} ` : "";
   return `${scope}${due} -is:suspended`;
 }
 
@@ -82,11 +83,12 @@ export async function fetchForecastCounts(
 ): Promise<Array<{ dayOffset: number; due: number }>> {
   const offsets = Array.from({ length: days }, (_, i) => i);
 
+  const scope = deckName ? (await deckScope(deckName, ankiFetch)) + " " : "";
   // One request, not thirty — see ankiMulti for why that matters so much here.
   const outcomes = await ankiMulti<number[]>(
     offsets.map((dayOffset) => ({
       action: "findCards",
-      params: { query: forecastQuery(dayOffset, deckName) },
+      params: { query: scope + forecastQuery(dayOffset) },
     })),
   );
 

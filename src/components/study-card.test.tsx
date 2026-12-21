@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { useState } from "react";
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { render, screen, cleanup } from "@testing-library/react";
+import { render, screen, cleanup, fireEvent } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 // audio.ts pulls in ankiFetch; the card here has no media, so a no-op stub is
 // enough to let the module import cleanly under jsdom.
@@ -103,5 +103,48 @@ describe("StudyCard new-card badge", () => {
     // Flag 1's colour is the themeable --flag-1 token, not the cream/gold default.
     expect(chip.style.borderColor).toBe("var(--flag-1)");
     expect(chip.style.color).toBe("var(--flag-1)");
+  });
+});
+
+describe("StudyCard keyboard shortcuts", () => {
+  function actions() {
+    return {
+      question: "Capital?", answer: "Paris", sounds: [], answering: false,
+      onReveal: vi.fn(), onAnswer: vi.fn(), onSuspend: vi.fn(), onEdit: vi.fn(),
+    };
+  }
+
+  it.each([" ", "1", "2", "s"])("ignores held and composing %j before and after reveal", (key) => {
+    const props = actions();
+    const { rerender } = render(<StudyCard {...props} isRevealed={false} />);
+    for (const isRevealed of [false, true]) {
+      rerender(<StudyCard {...props} isRevealed={isRevealed} />);
+      fireEvent.keyDown(document.body, { key, repeat: true });
+      fireEvent.keyDown(document.body, { key, isComposing: true });
+      const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+      event.preventDefault();
+      fireEvent(document.body, event);
+    }
+    expect(props.onReveal).not.toHaveBeenCalled();
+    expect(props.onAnswer).not.toHaveBeenCalled();
+    expect(props.onSuspend).not.toHaveBeenCalled();
+  });
+
+  it("lets Space activate the focused Fail button exactly once", async () => {
+    const props = actions();
+    const user = userEvent.setup();
+    render(<StudyCard {...props} isRevealed />);
+    screen.getByRole("button", { name: /Fail/ }).focus();
+    await user.keyboard(" ");
+    expect(props.onAnswer.mock.calls).toEqual([[1]]);
+  });
+
+  it("keeps a typed answer open while composing or holding Enter", () => {
+    const props = actions();
+    render(<StudyCard {...props} question={QUESTION} isRevealed={false} />);
+    const input = screen.getByPlaceholderText("Type your answer…");
+    fireEvent.keyDown(input, { key: "Enter", isComposing: true });
+    fireEvent.keyDown(input, { key: "Enter", repeat: true });
+    expect(props.onReveal).not.toHaveBeenCalled();
   });
 });

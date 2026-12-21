@@ -11,7 +11,6 @@ import {
   deckParent,
   formatDeckPath,
   isCardInDeck,
-  subdecksOf,
   type DeckNode,
 } from "@/lib/deck";
 import { renameDeckPrefs } from "@/lib/deck-prefs";
@@ -175,17 +174,6 @@ export function AllDecksList({
     });
   }
 
-  // noteCounts already spans subdecks (the `deck:` search matches descendants),
-  // so a deck's own entry is the full total — use it directly. It surfaces the
-  // hidden total so a parent that looks "Empty" but holds notes under its
-  // children can't be deleted by surprise. Counts load after the rows, so this
-  // may be undefined; pass it through and let the dialog count on demand rather
-  // than warning about "0 notes".
-  const deletingSubdeckCount = deletingDeck
-    ? subdecksOf(decks, deletingDeck).length
-    : 0;
-  const deletingNoteTotal = deletingDeck ? noteCounts[deletingDeck] : undefined;
-
   // Move mirrors the deck-settings flow: renameDeck moves the deck (and its
   // subtree) under the chosen parent, then we record redirects and refresh.
   async function handleMove(newName: string) {
@@ -328,9 +316,8 @@ export function AllDecksList({
 
       {deletingDeck && (
         <DeleteDeckDialog
+          key={deletingDeck}
           deckName={deletingDeck}
-          noteCount={deletingNoteTotal}
-          subdeckCount={deletingSubdeckCount}
           onCancel={() => setDeletingDeck(null)}
           onDeleted={() => {
             setDeletingDeck(null);

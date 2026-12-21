@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import { deferred } from "@/test/deferred";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   render,
+  fireEvent,
   screen,
   cleanup,
   waitFor,
@@ -29,7 +31,10 @@ const { state, reset, gate } = vi.hoisted(() => {
   };
   // An optional latch a test can set to hold renameDeck's final delete open,
   // simulating a slow round trip so a mid-flight navigation can race it.
-  const gate = { wait: null as Promise<void> | null };
+  const gate = {
+    wait: null as Promise<void> | null,
+    notes: null as Promise<void> | null,
+  };
   const reset = () => {
     state.decks = new Set(["Spanish", "Spanish::Verbs", "Other"]);
     state.cardDeck = new Map([
@@ -43,6 +48,7 @@ const { state, reset, gate } = vi.hoisted(() => {
       [3, 30],
     ]);
     gate.wait = null;
+    gate.notes = null;
   };
   reset();
   return { state, reset, gate };
@@ -84,7 +90,7 @@ const syncMock = vi.hoisted(() => ({
     refreshedAt: 0,
     sync: () => {},
     refresh: () => {},
-    noteSyncAttempt: () => {},
+    syncAfterReview: () => {},
     pageLoading: false,
     registerPageLoad: () => () => {},
   },
@@ -92,8 +98,11 @@ const syncMock = vi.hoisted(() => ({
 vi.mock("@/lib/sync-context", () => ({ useSync: () => syncMock.value }));
 
 vi.mock("@/lib/anki-fetch", () => ({
-  ankiMulti: async (actions: { params: { query: string } }[]) =>
-    actions.map(({ params }) => ({ ok: true, value: matchDeckQuery(params.query) })),
+  ankiMulti: async (actions: { action: string; params: { query: string } }[]) =>
+    actions.map(({ action, params }) => ({
+      ok: true,
+      value: action === "setSpecificValueOfCard" ? [true] : matchDeckQuery(params.query),
+    })),
   ankiFetch: vi.fn(async (action: string, params: FetchParams = {}) => {
     switch (action) {
       case "findNotes": {
@@ -103,9 +112,21 @@ vi.mock("@/lib/anki-fetch", () => ({
           if (cards.includes(cid)) noteIds.push(nid);
         return noteIds;
       }
-      case "findCards":
-        return matchDeckQuery(params.query ?? "");
+      case "findCards": {
+        const names = params.query?.split(" OR ")
+          .map((term) => [...state.decks][Number(term.slice(4)) - 1]);
+        return [...state.cardDeck].filter(([, d]) => names?.includes(d)).map(([cid]) => cid);
+      }
+      case "getDeckStats":
+        return Object.fromEntries([...state.decks].map((name, i) => [
+          i + 1, { total_in_deck: [...state.cardDeck.values()].filter((d) => d === name).length },
+        ]));
       case "notesInfo":
+        if (gate.notes) {
+          const wait = gate.notes;
+          gate.notes = null;
+          await wait;
+        }
         return (params.notes ?? []).map((nid: number) => ({
           noteId: nid,
           modelName: "Basic",
@@ -139,13 +160,13 @@ vi.mock("@/lib/anki-fetch", () => ({
         return { id: 1 };
       case "createDeck":
         state.decks.add(params.deck!);
-        return 99;
+        return [...state.decks].indexOf(params.deck!) + 1;
       case "changeDeck":
         for (const cid of params.cards ?? [])
           state.cardDeck.set(cid, params.deck!);
         return null;
       case "setDeckConfigId":
-        return null;
+        return true;
       case "deleteDecks":
         if (gate.wait) await gate.wait;
         for (const d of params.decks ?? []) state.decks.delete(d);
@@ -174,8 +195,9 @@ vi.mock("@/components/card-form", () => ({
   ),
 }));
 
+import { recordDeckRedirect } from "@/lib/deck-redirects";
 import { DeckDetailPage } from "./deck-detail";
-import { ankiFetch } from "@/lib/anki-fetch";
+import { ankiFetch, fetchAllDueCounts } from "@/lib/anki-fetch";
 
 const store = new Map<string, string>();
 Object.defineProperty(window, "localStorage", {
@@ -204,9 +226,15 @@ function Landed({ name }: { name: string }) {
   return <div data-testid={name}>{pathname + search}</div>;
 }
 
+function GoToOther() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate("/decks/Other")}>switch deck</button>;
+}
+
 function pageTree(entry: string) {
   return (
     <MemoryRouter initialEntries={[entry]}>
+      <GoToOther />
       {/* Always-mounted probe, so a test can read the URL even when the
           destination is the deck page itself (a move lands on one). */}
       <Landed name="location" />
@@ -542,6 +570,17 @@ describe("DeckDetailPage header menu", () => {
 // The deck page is the one most likely to be left open overnight, so it has to
 // follow the app-wide staleness refresh (see SyncProvider) rather than sitting
 // on the data it fetched when it mounted.
+it("keeps Study available on failed counts until a retry confirms zero", async () => {
+  vi.mocked(fetchAllDueCounts)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ Spanish: { new: 0, learn: 0, review: 0 } });
+  renderPage();
+  const retry = await screen.findByText("Retry");
+  expect(screen.getByRole("link", { name: "Study" })).toBeTruthy();
+  await userEvent.setup().click(retry);
+  expect(await screen.findByText("No cards due")).toBeTruthy();
+});
+
 describe("DeckDetailPage background refresh", () => {
   it("re-reads the deck when the app refreshes, without blanking the list", async () => {
     const { applySync } = renderPage();
@@ -587,4 +626,47 @@ describe("DeckDetailPage background refresh", () => {
       ).length;
     expect(deckLoads).toBe(1);
   });
+});
+
+it("discards a late background refresh from a different deck", async () => {
+  const { applySync } = renderPage();
+  await screen.findByText("Front 1");
+  const old = deferred<number[]>();
+  vi.mocked(ankiFetch).mockReturnValueOnce(old.promise);
+  syncMock.value = { ...syncMock.value, refreshedAt: 123 };
+  applySync();
+  await userEvent.click(screen.getByText("switch deck"));
+  await screen.findByText("Front 3");
+  await act(async () => old.resolve([1, 2]));
+  expect(screen.queryByText("Front 1")).toBeNull();
+  expect(screen.getByText("Front 3")).toBeTruthy();
+});
+
+it("redirects a missing reserved deck even when resolving its ID fails", async () => {
+  recordDeckRedirect("Current", "Other");
+  renderPage("/decks/Current");
+  await screen.findByText("Front 3");
+  expect(screen.getByTestId("location").textContent).toBe("/decks/Other");
+});
+
+it("returns home from a deleted reserved deck without a redirect", async () => {
+  renderPage("/decks/Filtered");
+  await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/"));
+});
+
+it("retains a concurrent deletion when a flag write interrupts a full refresh", async () => {
+  const { applySync } = renderPage();
+  const row = (await screen.findByText("Front 1")).closest<HTMLElement>("[data-note-id]")!;
+  const old = deferred<void>();
+  gate.notes = old.promise;
+  syncMock.value = { ...syncMock.value, refreshedAt: 123 };
+  applySync();
+  await waitFor(() => expect(gate.notes).toBeNull());
+  state.noteCard.delete(2);
+  row.focus();
+  fireEvent.keyDown(row, { key: "2", metaKey: true });
+  await waitFor(() => expect(screen.queryByText("Front 2")).toBeNull());
+  await act(async () => old.resolve());
+  expect(screen.queryByText("Front 2")).toBeNull();
+  expect(screen.getByText("Front 1")).toBeTruthy();
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { CardList } from "@/components/card-list";
 import { DeckHeaderMenu } from "@/components/deck-header-menu";
@@ -21,26 +21,25 @@ import {
 import { fetchDeckNames, renameDeck } from "@/lib/decks";
 import { recordDeckRedirect, resolveDeckRedirect } from "@/lib/deck-redirects";
 import { renameDeckPrefs } from "@/lib/deck-prefs";
-import { fetchNotes, findNoteIds } from "@/lib/notes";
+import { fetchNotes, findDeckNoteIds } from "@/lib/notes";
 import { useSync } from "@/lib/sync-context";
 import type { Note, DueCounts } from "@/lib/types";
 
 // Fetch everything the page renders for a deck, in one place so the initial
 // (spinner-backed) load and the silent post-edit refresh stay in sync.
 async function fetchDeckData(deckName: string) {
-  const [noteIds, allDeckNames] = await Promise.all([
-    findNoteIds(`deck:"${deckName}"`),
+  const [ids, names] = await Promise.allSettled([
+    findDeckNoteIds(deckName),
     fetchDeckNames(),
   ]);
 
-  // deckNames is authoritative for existence: a deck reached via a stale
-  // history entry (renamed/deleted) won't be in it, and findNotes would just
-  // return [] and render a phantom empty deck under the old name.
-  const exists = allDeckNames.includes(deckName);
-
-  const subdecks = subdecksOf(allDeckNames, deckName).sort(compareDeckPaths);
-
-  const notes = await fetchNotes(noteIds);
+  // Only an authoritative deck list can confirm a stale history entry.
+  // Resolving a missing reserved name by ID also rejects the note lookup.
+  if (names.status === "rejected") throw names.reason;
+  if (!names.value.includes(deckName)) return null;
+  if (ids.status === "rejected") throw ids.reason;
+  const subdecks = subdecksOf(names.value, deckName).sort(compareDeckPaths);
+  const notes = await fetchNotes(ids.value);
 
   const allCardIds = notes.flatMap((n) => n.cards ?? []);
   let suspendedCardIds: number[] = [];
@@ -75,7 +74,7 @@ async function fetchDeckData(deckName: string) {
     }
   }
 
-  return { subdecks, notes, suspendedCardIds, noteDecks, noteFlags, exists };
+  return { subdecks, notes, suspendedCardIds, noteDecks, noteFlags };
 }
 
 // The `?note=` link target, as a note id. Anything that isn't one — a truncated
@@ -154,9 +153,19 @@ export function DeckDetailPage() {
   // breadcrumb click) before it resolves. Read in the rename handler to detect
   // that — refs can't be read during render, so the effect below keeps it fresh.
   const liveDeckName = useRef(deckName);
-  useEffect(() => {
+  const pendingLoad = useRef<symbol | null>(null);
+  const dueRequest = useRef(0);
+  const invalidateReads = useCallback(() => {
+    pendingLoad.current = null;
+    dueRequest.current++;
+  }, []);
+  useLayoutEffect(() => {
     liveDeckName.current = deckName;
-  }, [deckName]);
+    return () => {
+      liveDeckName.current = "";
+      invalidateReads();
+    };
+  }, [deckName, invalidateReads]);
   // The last rename's from→to mapping, handed to the card list so it can carry
   // a scoped subdeck selection over to the renamed name in place.
   const [scopeRenames, setScopeRenames] = useState<DeckRename[] | null>(null);
@@ -196,120 +205,109 @@ export function DeckDetailPage() {
     if (loading) return registerPageLoad();
   }, [loading, registerPageLoad]);
 
+  const [countsUnavailable, setCountsUnavailable] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const refreshDue = useCallback(async (subdeckList: string[]) => {
-    try {
-      setDueByDeck(await fetchAllDueCounts([deckName, ...subdeckList]));
-    } catch {
-      // keep the previous counts
-    }
+    if (liveDeckName.current !== deckName) return;
+    const request = ++dueRequest.current;
+    const counts = await fetchAllDueCounts([deckName, ...subdeckList]).catch(() => null);
+    if (request !== dueRequest.current) return;
+    setDueByDeck(counts ?? {});
+    setCountsUnavailable(!counts);
   }, [deckName]);
 
-  // The view-scoped refresh used after in-place edits, over the subdecks
-  // already in state.
   const refreshDueForView = useCallback(
     () => refreshDue(subdecks),
     [refreshDue, subdecks],
   );
 
-  const applyData = useCallback(
-    (data: Awaited<ReturnType<typeof fetchDeckData>>) => {
+  // Only the latest full snapshot may publish, including after navigation.
+  const load = useCallback(async (initial: boolean) => {
+    if (liveDeckName.current !== deckName) return;
+    const request = Symbol();
+    pendingLoad.current = request;
+    dueRequest.current++;
+    try {
+      const data = await fetchDeckData(deckName);
+      if (request !== pendingLoad.current) return;
+      if (!data) {
+        const renamedTo = resolveDeckRedirect(deckName);
+        navigate(renamedTo ? `/decks/${encodeURIComponent(renamedTo)}` : "/", { replace: true });
+        return;
+      }
       setSubdecks(data.subdecks);
       setNotes(data.notes);
       setSuspendedCardIds(data.suspendedCardIds);
       setNoteDecks(data.noteDecks);
       setNoteFlags(data.noteFlags);
-    },
-    [],
-  );
-
-  // Silent in-place refresh after a card is added, edited, or deleted — no
-  // blocking spinner and no full page reload, so the list just updates under
-  // the (now-closed) editor. A same-deck single-note edit hands us the updated
-  // note; patch it into state instead of refetching the whole deck (notesInfo
-  // + getDecks over every note, several round trips on a large deck).
-  const refresh = useCallback(async (updatedNote?: Note) => {
-    if (updatedNote && notes.some((n) => n.noteId === updatedNote.noteId)) {
-      setNotes((prev) =>
-        prev.map((n) => (n.noteId === updatedNote.noteId ? updatedNote : n)),
-      );
-      return;
-    }
-    try {
-      // Use the just-fetched subdeck list, not the subdecks still in state — a
-      // refresh can surface a brand-new subdeck (a move or add that created a
-      // deck), and refreshDueForView would miss its due counts until the next
-      // full load.
-      const data = await fetchDeckData(deckName);
-      applyData(data);
+      setError(null);
+      setRefreshFailed(false);
       await refreshDue(data.subdecks);
     } catch {
-      // Keep the current view if a refresh fails; the user just acted on it.
+      if (request !== pendingLoad.current) return;
+      if (initial) setError("Could not load notes. Make sure Anki is running.");
+      else setRefreshFailed(true);
+    } finally {
+      if (request === pendingLoad.current) {
+        pendingLoad.current = null;
+        setLoading(false);
+      }
     }
-  }, [deckName, notes, applyData, refreshDue]);
+  }, [deckName, navigate, refreshDue]);
 
-  // Pick up an app-wide refresh (SyncProvider's staleness policy, or the user's
-  // own Cmd+R). This page is the one most likely to be left open overnight, and
-  // without this it would keep showing yesterday's due counts after everything
-  // else had moved on. Reuses the silent in-place path above rather than the
-  // load effect below, so a background refresh never blanks the list behind a
-  // spinner.
-  const refreshRef = useRef(refresh);
-  useEffect(() => {
-    refreshRef.current = refresh;
-  }, [refresh]);
-  const refreshedAtSeen = useRef(refreshedAt);
-  useEffect(() => {
-    // Skip the value present at mount: the load effect below is already
-    // fetching this deck, and refetching on top of it would double the work.
-    if (refreshedAtSeen.current === refreshedAt) return;
-    refreshedAtSeen.current = refreshedAt;
-    refreshRef.current();
-    // `refresh` is read through a ref on purpose — it changes identity whenever
-    // `notes` does, so depending on it directly would refetch in a loop.
-  }, [refreshedAt]);
+  // A partial patch cannot replace an in-flight full refresh. That refresh
+  // may include unrelated deletions, additions or sync changes. Restart it
+  // after the write so neither the patch nor those changes are lost.
+  const refreshAfterPatch = useCallback((countsChanged: boolean) => {
+    if (liveDeckName.current !== deckName) return;
+    if (pendingLoad.current) return load(false);
+    if (countsChanged) return refreshDueForView();
+  }, [deckName, load, refreshDueForView]);
+
+  const refresh = useCallback(async (updatedNote?: Note) => {
+    if (liveDeckName.current !== deckName) return;
+    if (updatedNote && notes.some((n) => n.noteId === updatedNote.noteId)) {
+      setNotes((prev) => prev.map((n) => n.noteId === updatedNote.noteId ? updatedNote : n));
+      await refreshAfterPatch(true);
+    } else {
+      await load(false);
+    }
+  }, [deckName, notes, refreshAfterPatch, load]);
+
+  const flagsChanged = useCallback(() => {
+    void refreshAfterPatch(false);
+  }, [refreshAfterPatch]);
+
+  const changedCards = useCallback((moved?: Note[], target?: string) => {
+    if (liveDeckName.current !== deckName) return;
+    if (moved && target) {
+      setNoteDecks((prev) => {
+        const next = { ...prev };
+        for (const note of moved) next[note.noteId] = target;
+        return next;
+      });
+    }
+    void refreshAfterPatch(true);
+  }, [deckName, refreshAfterPatch]);
 
   useEffect(() => {
-    // We just renamed the opened deck and navigated to its new URL; our state is
-    // already the renamed deck's, so skip the refetch and its spinner.
     if (renamedSelfTo.current === deckName) {
       renamedSelfTo.current = null;
       setSelfRenameTo(null);
       return;
     }
+    setLoading(true);
+    setError(null);
+    setRefreshFailed(false);
+    void load(true);
+  }, [deckName, load]);
 
-    let cancelled = false;
-
-    async function load() {
-      setLoading(true);
-      setError(null);
-      try {
-        const data = await fetchDeckData(deckName);
-        if (cancelled) return;
-        // If the deck no longer exists (landed here via a stale history entry
-        // after a rename or delete), forward to its new name when known,
-        // otherwise fall back to the deck list. Replace the entry either way so
-        // back doesn't return here.
-        if (!data.exists) {
-          const renamedTo = resolveDeckRedirect(deckName);
-          navigate(
-            renamedTo ? `/decks/${encodeURIComponent(renamedTo)}` : "/",
-            { replace: true },
-          );
-          return;
-        }
-        applyData(data);
-        if (cancelled) return;
-        await refreshDue(data.subdecks);
-      } catch {
-        if (!cancelled) setError("Could not load notes. Make sure Anki is running.");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-
-    load();
-    return () => { cancelled = true; };
-  }, [deckName, applyData, refreshDue, navigate]);
+  const refreshedAtSeen = useRef(refreshedAt);
+  useEffect(() => {
+    if (refreshedAtSeen.current === refreshedAt) return;
+    refreshedAtSeen.current = refreshedAt;
+    void load(loading);
+  }, [refreshedAt, loading, load]);
 
   // Rename follows the scoped subdeck the way the header's other actions do: a
   // selected subdeck is what you rename, not the deck the page opened on.
@@ -360,6 +358,8 @@ export function DeckDetailPage() {
       // forward any stale history to the new name.
       if (liveDeckName.current !== deckName) return;
 
+      const interruptedLoad = pendingLoad.current !== null;
+      invalidateReads();
       // Rename the deck (and its subdecks) in place so the list, subdeck chips,
       // and due counts follow the new name without a reload. The plan maps every
       // affected deck exactly, so a plain lookup rewrites each stored name.
@@ -378,11 +378,12 @@ export function DeckDetailPage() {
       });
 
       if (renamingSelf) {
-        // The opened deck's own name changed, so its URL is now stale — move to
-        // the new one, replacing the dead entry. Our state already matches, so
-        // the destination render and load effect skip the reload and spinner.
-        renamedSelfTo.current = newName;
-        setSelfRenameTo(newName);
+        // An interrupted refresh may have other changes to publish. Allow
+        // the new route to load normally in that case.
+        if (!interruptedLoad) {
+          renamedSelfTo.current = newName;
+          setSelfRenameTo(newName);
+        }
         navigate(`/decks/${encodeURIComponent(newName)}`, { replace: true });
       } else {
         // A scoped subdeck rename stays put on the parent deck's page. Carry the
@@ -390,6 +391,7 @@ export function DeckDetailPage() {
         // to the card list so its scoped segment moves with it.
         setScopedDeck((prev) => (prev ? rename(prev) : prev));
         setScopeRenames(renames);
+        if (interruptedLoad) void load(false);
       }
     } catch (err) {
       setRenameError(err instanceof Error ? err.message : "Rename failed.");
@@ -418,11 +420,8 @@ export function DeckDetailPage() {
         isCardInDeck(noteDecks[n.noteId] ?? deckName, targetDeck),
       ).length
     : notes.length;
-  const targetSubdecks = scopedDeck
-    ? subdecksOf(subdecks, targetDeck)
-    : subdecks;
-  const due = dueByDeck[targetDeck] ?? { new: 0, learn: 0, review: 0 };
-  const totalDue = due.new + due.learn + due.review;
+  const due = dueByDeck[targetDeck];
+  const canStudy = !due || due.new + due.learn + due.review > 0;
   const studyTo = `/decks/${encodedTarget}/study`;
 
   return (
@@ -493,7 +492,7 @@ export function DeckDetailPage() {
               Add note
               <kbd className="relative top-px font-sans text-[11px] leading-none text-foreground/30">A</kbd>
             </button>
-            {totalDue > 0 ? (
+            {canStudy ? (
               <Link
                 to={studyTo}
                 className="rounded-lg bg-foreground px-4 py-2 text-sm font-medium text-background"
@@ -512,10 +511,21 @@ export function DeckDetailPage() {
               deck={targetDeck}
               isOpenedDeck={!scopedDeck}
               noteCount={targetNoteCount}
-              subdeckCount={targetSubdecks.length}
             />
           </div>
         </div>
+        {countsUnavailable && (
+          <p role="alert" className="mt-2 text-sm text-foreground/60">
+            Due counts unavailable.{" "}
+            <button className="underline" onClick={refreshDueForView}>Retry</button>
+          </p>
+        )}
+        {refreshFailed && (
+          <p role="alert" className="mt-2 text-sm text-red-500">
+            Couldn’t refresh this deck.{" "}
+            <button className="underline" onClick={() => void load(false)}>Retry</button>
+          </p>
+        )}
         {renameError && (
           <p className="mt-2 text-sm text-red-500">{renameError}</p>
         )}
@@ -532,8 +542,9 @@ export function DeckDetailPage() {
           noteDecks={noteDecks}
           subdecks={subdecks}
           scopeRenames={scopeRenames}
-          onSuspendChange={refreshDueForView}
-          onCardsMoved={refreshDueForView}
+          onSuspendChange={changedCards}
+          onFlagsChanged={flagsChanged}
+          onCardsMoved={changedCards}
           onChanged={refresh}
           showAddForm={showAddForm}
           onShowAddForm={setShowAddForm}

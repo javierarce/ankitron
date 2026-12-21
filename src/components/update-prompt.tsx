@@ -85,10 +85,17 @@ export function UpdatePrompt() {
       // onto the dying one — then relaunch into the new version.
       setPhase("restarting");
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("stop_anki_for_update");
-
       const { relaunch } = await import("@tauri-apps/plugin-process");
-      await relaunch();
+      try {
+        await invoke("stop_anki_for_update");
+        await relaunch();
+      } catch (error) {
+        const ready = await invoke<boolean>("resume_anki_after_update").catch(() => false);
+        if (!ready) {
+          throw new Error("The update was installed. Quit and reopen Ankitron to reconnect to Anki.", { cause: error });
+        }
+        throw error;
+      }
     } catch (err) {
       setErrMsg(err instanceof Error ? err.message : String(err));
       setPhase("error");

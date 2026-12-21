@@ -2,11 +2,13 @@
 // an argument — selection commands, action callbacks, the search ref — so the
 // effect's dependencies are exactly what the handler reads.
 
+import type { Note } from "@/lib/types";
 import { useEffect, type RefObject } from "react";
 import { isScrollLocked } from "@/hooks/use-scroll-lock";
 import { visibleNoteRows, focusedNoteRow } from "@/hooks/use-note-selection";
 
 interface CardListShortcutsOptions {
+  filteredNotes: Note[];
   /** Disabled while any dialog is open — the dialogs own the keyboard then. */
   enabled: boolean;
   searchRef: RefObject<HTMLInputElement | null>;
@@ -39,6 +41,7 @@ interface CardListShortcutsOptions {
 }
 
 export function useCardListShortcuts({
+  filteredNotes,
   enabled,
   searchRef,
   canUndoTags,
@@ -60,7 +63,7 @@ export function useCardListShortcuts({
 }: CardListShortcutsOptions) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (!enabled) return;
+      if (!enabled || e.defaultPrevented || e.isComposing) return;
       // A modal overlay above the list (e.g. the command palette) holds the
       // scroll lock; don't let list shortcuts fire behind it.
       if (isScrollLocked()) return;
@@ -92,10 +95,9 @@ export function useCardListShortcuts({
         return;
       }
       if ((e.metaKey || e.ctrlKey) && (e.key === "a" || e.key === "A")) {
-        const rows = visibleNoteRows();
-        if (rows.length > 0) {
+        if (filteredNotes.length > 0) {
           e.preventDefault();
-          replaceSelection(rows.map((el) => Number(el.dataset.noteId)));
+          replaceSelection(filteredNotes.map((note) => note.noteId));
         }
         return;
       }
@@ -122,10 +124,10 @@ export function useCardListShortcuts({
         // Only toggle the focused row. Falling back to the hovered row would
         // hijack Space-to-scroll for mouse users, since the cursor usually
         // rests over the list while reading.
-        const row = target?.closest("[data-note-id]") as HTMLElement | null;
-        if (row) {
+        if (target?.matches?.("[data-note-id]")) {
           e.preventDefault();
-          const id = Number(row.dataset.noteId);
+          if (e.repeat) return;
+          const id = Number(target.dataset.noteId);
           toggleSelected(id);
           setAnchor(id);
         }
@@ -213,6 +215,7 @@ export function useCardListShortcuts({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    filteredNotes,
     enabled,
     searchRef,
     canUndoTags,

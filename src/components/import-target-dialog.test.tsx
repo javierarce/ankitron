@@ -67,7 +67,7 @@ describe("ImportTargetDialog", () => {
     );
     // Importing back into the source deck explains noteId matching.
     expect(
-      screen.getByText(/matching noteIds will be updated/),
+      screen.getByText(/all their cards are in this deck or its subdecks/),
     ).toBeTruthy();
     await user.click(screen.getByRole("button", { name: "Import" }));
 

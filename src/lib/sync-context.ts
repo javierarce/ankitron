@@ -48,15 +48,8 @@ export interface SyncContextValue {
    * provider's own staleness catch-up doesn't come through here.
    */
   refresh: () => void;
-  /**
-   * Tell the staleness clock a sync just ran somewhere else. The study page
-   * owns the end-of-session sync (it has its own inline retry, which the corner
-   * pill would only duplicate). Refreshing is suppressed while a session is
-   * open, so the clock is frozen for its whole duration: without this, any
-   * session ending more than the staleness window after the last sync would
-   * draw a second, pointless one right behind study's own.
-   */
-  noteSyncAttempt: () => void;
+  /** Sync completed reviews after any earlier sync. The summary shows failures inline. */
+  syncAfterReview: (restartAnki?: boolean) => void;
   /** True while at least one page is showing its own blocking load spinner. */
   pageLoading: boolean;
   /**
@@ -76,7 +69,7 @@ export const SyncContext = createContext<SyncContextValue>({
   sync: () => {},
   reconnect: () => {},
   refresh: () => {},
-  noteSyncAttempt: () => {},
+  syncAfterReview: () => {},
   pageLoading: false,
   registerPageLoad: () => () => {},
 });

@@ -184,7 +184,7 @@ export function ImportTargetDialog({
             />
             <p className="flex-1 text-xs text-foreground/60">
               {willMatchByNoteId
-                ? "Notes with matching noteIds will be updated; new ones added."
+                ? "Matching notes can be updated if all their cards are in this deck or its subdecks. New notes will be added."
                 : "All notes will be added as new — noteId matching is skipped for cross-deck imports."}
             </p>
           </div>

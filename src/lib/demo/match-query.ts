@@ -18,7 +18,7 @@
 
 import { foldText } from "../fold-text";
 import { isCardInDeck } from "../deck";
-import type { DemoNote } from "./fixtures";
+import { DECKS, type DemoNote } from "./fixtures";
 
 // --- Lexer -----------------------------------------------------------------
 
@@ -53,7 +53,10 @@ function lex(query: string): Token[] {
       let inQuote = false;
       while (i < query.length) {
         const ch = query[i];
-        if (ch === '"') {
+        if (ch === "\\" && i + 1 < query.length) {
+          text += query.slice(i, i + 2);
+          i += 2;
+        } else if (ch === '"') {
           inQuote = !inQuote;
           text += ch;
           i++;
@@ -170,6 +173,9 @@ function matchesValue(candidate: string, value: string): boolean {
 function deckMatches(note: DemoNote, value: string): boolean {
   // A wildcard (`French::*`, `Fr*`) full-matches the deck path; a plain name
   // matches the deck and its whole subtree, the way Anki's `deck:` scopes.
+  if (/\\[\\"*_]/.test(value)) {
+    return isCardInDeck(note.deckName, value.replace(/\\([\\"*_])/g, "$1"));
+  }
   if (value.includes("*")) {
     return wildcardRegExp(foldText(value), true).test(foldText(note.deckName));
   }
@@ -213,6 +219,8 @@ function leafMatches(note: DemoNote, term: string): boolean {
     const name = term.slice(0, colon).toLowerCase();
     const value = unquote(term.slice(colon + 1));
     switch (name) {
+      case "did":
+        return DECKS.some((deck) => deck.id === Number(value) && deck.name === note.deckName);
       case "deck":
         return deckMatches(note, value);
       case "tag":

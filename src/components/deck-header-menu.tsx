@@ -18,15 +18,8 @@ interface DeckHeaderMenuProps {
    * Only affects where a move lands (see handleMove).
    */
   isOpenedDeck: boolean;
-  /**
-   * Notes in this deck and its subdecks — what a delete would destroy. The page
-   * already has them, so passing the count keeps the confirm dialog honest
-   * without a round trip (and tells us whether an empty Default deck has
-   * anything left to remove).
-   */
+  /** Only used to disable emptying an already-empty Default deck. */
   noteCount: number;
-  /** Subdecks that would go with it, likewise already known to the page. */
-  subdeckCount: number;
 }
 
 /**
@@ -47,7 +40,6 @@ export function DeckHeaderMenu({
   deck,
   isOpenedDeck,
   noteCount,
-  subdeckCount,
 }: DeckHeaderMenuProps) {
   const navigate = useNavigate();
   const [showMove, setShowMove] = useState(false);
@@ -162,9 +154,8 @@ export function DeckHeaderMenu({
 
       {showDelete && (
         <DeleteDeckDialog
+          key={deck}
           deckName={deck}
-          noteCount={noteCount}
-          subdeckCount={subdeckCount}
           onCancel={() => setShowDelete(false)}
           // The page we're on describes a deck that no longer exists — and if a
           // subdeck was deleted, the list around it is stale too. Fall back to

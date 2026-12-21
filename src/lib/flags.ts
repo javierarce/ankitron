@@ -5,11 +5,10 @@
 // note's shown flag is the flag of its first flagged card. For the common
 // single-card note this is exactly Anki's per-card behaviour.
 //
-// AnkiConnect has no dedicated flag action and cardsInfo doesn't return the
-// flag, so writing goes through setSpecificValueOfCard (the raw `flags` column,
-// which isn't a guarded key) and reading is inferred from `flag:N` searches.
+// cardsInfo returns flags but renders every card. Bulk reads use flag:N
+// searches to avoid that cost. Writes use setSpecificValueOfCard.
 
-import { ankiFetch, ankiMulti } from "./anki-fetch";
+import { ankiMulti } from "./anki-fetch";
 
 export interface FlagDef {
   /** Anki's flag number, 1–7 (0 is "no flag"). */
@@ -85,26 +84,23 @@ export async function fetchCardFlags(
   return flags;
 }
 
-/**
- * Set (or clear, with 0) the flag on every card in `cardIds`. Writes one card
- * at a time — setSpecificValueOfCard takes a single card — and in parallel, so
- * a whole note's cards flip together. `flags` is a card column, so the value
- * must be the integer 0–7: setSpecificValueOfCard setattr's it onto the card
- * and Anki flushes that through a protobuf `uint32 flags` field, which rejects
- * a string — sending "3" makes the write fail (or silently no-op), leaving the
- * old flag in place. So pass the number, not its string form.
- */
-export async function setNoteFlag(
-  cardIds: number[],
-  flag: number,
-): Promise<void> {
-  await Promise.all(
-    cardIds.map((card) =>
-      ankiFetch("setSpecificValueOfCard", {
-        card,
-        keys: ["flags"],
-        newValues: [flag],
-      }),
-    ),
-  );
+// Keep at most one batch in flight. A multi envelope can succeed even
+// when a card returns [[false, reason]] instead of [true].
+export async function setNoteFlag(cardIds: number[], flag: number): Promise<void> {
+  for (let i = 0; i < cardIds.length; i += 25) {
+    const results = await ankiMulti<unknown>(
+      cardIds.slice(i, i + 25).map((card) => ({
+        action: "setSpecificValueOfCard",
+        params: { card, keys: ["flags"], newValues: [flag] },
+      })),
+    );
+    for (const result of results) {
+      if (!result.ok) throw new Error(result.error);
+      const ack = result.value;
+      if (!Array.isArray(ack) || ack.length !== 1 || ack[0] !== true) {
+        const reason = Array.isArray(ack) && Array.isArray(ack[0]) && ack[0][1];
+        throw new Error(reason || "Anki didn't confirm the flag change.");
+      }
+    }
+  }
 }

@@ -9,7 +9,8 @@ import { ensureClozeTypedModel } from "@/lib/cloze-typed-model";
 import { createDeck } from "@/lib/decks";
 import {
   importDeck,
-  isExportedDeck,
+  validateExportedDeck,
+  retryStaleNotes,
   type ExportedDeck,
   type ImportResult,
 } from "@/lib/import-export";
@@ -28,12 +29,7 @@ export function useDeckImport() {
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<ImportResult | null>(null);
   const [error, setError] = useState<string | null>(null);
-  // Kept after a successful import so "Overwrite anyway" can re-run it, and as
-  // the signal that Anki changed and the page needs a reload on dismiss.
-  const [lastImport, setLastImport] = useState<{
-    target: string;
-    parsed: ExportedDeck;
-  } | null>(null);
+  const [lastTarget, setLastTarget] = useState<string | null>(null);
 
   async function beginImportFromFile(file: File) {
     setError(null);
@@ -46,9 +42,7 @@ export function useDeckImport() {
       } catch {
         throw new Error("Invalid JSON file.");
       }
-      if (!isExportedDeck(json)) {
-        throw new Error("File is not a valid deck export.");
-      }
+      validateExportedDeck(json);
       setPending(json);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not read file.");
@@ -62,7 +56,7 @@ export function useDeckImport() {
       if (isNew) {
         await createDeck(target);
       }
-      const addOnly = target !== pending.deckName;
+      const addOnly = isNew || target !== pending.deckName;
       const r = await importDeck(
         target,
         pending,
@@ -70,7 +64,7 @@ export function useDeckImport() {
         { addOnly },
       );
       setResult(r);
-      setLastImport({ target, parsed: pending });
+      setLastTarget(target);
       setPending(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Import failed.");
@@ -81,17 +75,10 @@ export function useDeckImport() {
   }
 
   async function runOverwrite() {
-    if (!lastImport) return;
+    if (!lastTarget || !result || importing) return;
     setImporting(true);
     try {
-      const addOnly = lastImport.target !== lastImport.parsed.deckName;
-      const r = await importDeck(
-        lastImport.target,
-        lastImport.parsed,
-        { ankiFetch, ensureClozeTypedModel },
-        { addOnly, overwriteStale: true },
-      );
-      setResult(r);
+      setResult(await retryStaleNotes(lastTarget, result, { ankiFetch, ensureClozeTypedModel }));
     } catch (err) {
       setResult(null);
       setError(err instanceof Error ? err.message : "Import failed.");
@@ -103,7 +90,7 @@ export function useDeckImport() {
   function dismissResult() {
     // Reload only when an import actually ran, so the page reflects the new
     // cards; a parse/validation error changed nothing.
-    if (lastImport) {
+    if (lastTarget) {
       window.location.reload();
       return;
     }

@@ -27,7 +27,7 @@ vi.mock("./anki-fetch", () => ({
       if (action === "saveDeckConfig") {
         const config = params.config!;
         state.presets[config.id as number] = { ...config };
-        return null;
+        return true;
       }
       return undefined;
     },
@@ -109,4 +109,18 @@ describe("countDecksSharingOptions", () => {
     state.failCountFor = "Spanish";
     expect(await countDecksSharingOptions("Spanish")).toBeNull();
   });
+});
+
+it("serializes writes to the same preset across decks", async () => {
+  await Promise.all([
+    setDeckAudioFlag("Spanish", "autoplay", true),
+    setDeckAudioFlag("German", "replayq", false),
+  ]);
+  expect(state.presets[1]).toMatchObject({ autoplay: true, replayq: false });
+});
+
+it("rejects a false save acknowledgement", async () => {
+  const { ankiFetch } = await import("./anki-fetch");
+  vi.mocked(ankiFetch).mockResolvedValueOnce(state.presets[1]).mockResolvedValueOnce(false);
+  await expect(setDeckAudioFlag("German", "autoplay", true)).rejects.toThrow(/rejected/);
 });

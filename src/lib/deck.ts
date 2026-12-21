@@ -269,10 +269,30 @@ export function planDeckRename(
     .map((d) => ({ from: d, to: newName + d.slice(oldName.length) }));
 }
 
+/** Quote a deck path for Anki search. Use deckScope for user-selected decks. */
+export function deckQuery(name: string): string {
+  return `deck:"${name.replace(/[\\"*_]/g, "\\$&")}"`;
+}
+
 type AnkiFetch = <T = unknown>(
   action: string,
   params?: Record<string, unknown>,
 ) => Promise<T>;
+
+/** Quoting cannot turn Anki's special deck operators into literal paths.
+ * Resolve only those two names via IDs, keeping ordinary searches local. */
+export function deckScope(name: string, fetch: AnkiFetch): string | Promise<string> {
+  if (!/^(current|filtered)$/i.test(name)) return deckQuery(name);
+  return fetch<Record<string, number>>("deckNamesAndIds").then((names) => {
+    const ids = Object.entries(names)
+      .filter(([path]) => isCardInDeck(path, name))
+      .map(([, id]) => id);
+    if (!Object.hasOwn(names, name) || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new Error("Couldn’t verify this deck.");
+    }
+    return "(" + ids.map((id) => `did:${id}`).join(" OR ") + ")";
+  });
+}
 
 /**
  * Rename a deck (and its subdecks). AnkiConnect has no renameDeck action and a
@@ -321,51 +341,108 @@ export async function renameDeck(
     }
   }
 
+  // did: selects the direct members of one deck without interpreting any
+  // search syntax in its name. Check all source data before the first write.
+  const sources = plan.map(({ from }) => from);
+  const counts = await deckTotals(sources, ankiFetch);
+  const moves = [];
   for (const { from, to } of plan) {
-    let configId: number | undefined;
-    try {
-      const config = await ankiFetch<{ id?: number }>("getDeckConfig", {
-        deck: from,
-      });
-      configId = config?.id;
-    } catch {
-      // Fall back to the new deck's default options group.
+    const sourceId = namesAndIds[from];
+    if (!Number.isSafeInteger(sourceId) || sourceId <= 0) {
+      throw new Error(`Invalid deck ID for "${from}".`);
     }
-
-    await ankiFetch("createDeck", { deck: to });
-
-    // Move only the deck's own cards; each subdeck is moved by its own entry,
-    // which preserves the hierarchy instead of flattening it.
-    const cardIds = await ankiFetch<number[]>("findCards", {
-      query: `deck:"${from}" -deck:"${from}::*"`,
+    const cards = await ankiFetch<number[]>("findCards", {
+      query: `did:${sourceId}`,
     });
-    if (cardIds.length > 0) {
-      await ankiFetch("changeDeck", { cards: cardIds, deck: to });
+    const hiddenEmpty = sourceId === 1 && counts[sourceId] === undefined && cards.length === 0;
+    if (!hiddenEmpty && cards.length !== counts[sourceId]?.total_in_deck) {
+      throw new Error(`Couldn't verify the card count for "${from}".`);
     }
-
-    if (configId != null) {
-      await ankiFetch("setDeckConfigId", { decks: [to], configId });
+    const config = await ankiFetch<{ id: number }>("getDeckConfig", { deck: from });
+    if (!Number.isSafeInteger(config?.id)) {
+      throw new Error(`Couldn't read the options for "${from}".`);
     }
+    moves.push({ from, to, cards, configId: config.id });
   }
 
-  // Since Anki 2.1.28 deleteDecks always removes the contained cards too, so we
-  // can only safely delete the originals once they're empty. Every card was just
-  // moved out, but double-check the whole subtree before the destructive delete
-  // rather than risk taking a stray card down with it.
-  const remaining = await ankiFetch<number[]>("findCards", {
-    query: `deck:"${oldName}"`,
-  });
-  if (remaining.length > 0) {
-    throw new Error(
-      `Rename incomplete: ${remaining.length} card${
-        remaining.length === 1 ? "" : "s"
-      } could not be moved out of "${oldName}".`,
-    );
+  // Set up the whole destination before moving any cards. Anki can
+  // normalize a new name to an existing deck even after our name checks.
+  const usedIds = new Set(Object.values(namesAndIds));
+  const targets = new Map<string, number>();
+  for (const { to, configId } of moves) {
+    const id = await ankiFetch<number>("createDeck", { deck: to });
+    if (!Number.isSafeInteger(id) || id <= 0 || usedIds.has(id)) {
+      throw new Error(`Couldn't create a separate deck for "${to}".`);
+    }
+    usedIds.add(id);
+    targets.set(to, id);
+    const configured = await ankiFetch<boolean>("setDeckConfigId", {
+      decks: [to], configId,
+    });
+    if (configured !== true) throw new Error(`Couldn't copy the options to "${to}".`);
+  }
+
+  for (const { from, to, cards } of moves) {
+    if (!cards.length) continue;
+    await verifyCardDeck(cards, from, ankiFetch);
+    await ankiFetch("changeDeck", { cards, deck: to });
+  }
+
+  // deleteDecks also deletes cards and newly added descendants. Fail closed
+  // if any card went elsewhere, either subtree changed, or a count is missing.
+  for (const { to, cards } of moves) {
+    await verifyCardDeck(cards, to, ankiFetch);
+  }
+  const live = await ankiFetch<Record<string, number>>("deckNamesAndIds");
+  if (
+    Object.keys(live).filter((name) => isCardInDeck(name, oldName)).length !== sources.length ||
+    plan.some(({ from, to }) => live[from] !== namesAndIds[from] || live[to] !== targets.get(to))
+  ) {
+    throw new Error("Decks changed during the move. Check both decks.");
+  }
+  const remaining = await deckTotals(sources, ankiFetch);
+  const sourceIds = sources.map((name) => live[name]);
+  for (const id of sourceIds) {
+    // The scheduler drops the built-in deck as soon as its last card moves.
+    if (id === 1 && remaining[id] === undefined) continue;
+    if (remaining[id]?.total_in_deck !== 0) {
+      throw new Error("Couldn't verify that the original decks are empty. Check both decks.");
+    }
+  }
+  // A filtered card still belongs to its home deck for deletion, even when
+  // the scheduler reports zero. Check all original IDs immediately before
+  // deletion, including any cards that arrived since the initial inventory.
+  for (const query of deckIdQueries(sourceIds)) {
+    const cards = await ankiFetch<number[]>("findCards", { query });
+    if (!Array.isArray(cards) || cards.length !== 0) {
+      throw new Error("Couldn't verify that the original decks are empty. Check both decks.");
+    }
   }
   await ankiFetch("deleteDecks", {
-    decks: plan.map((p) => p.from),
+    decks: sources,
     cardsToo: true,
   });
 
   return plan;
+}
+
+/** Bound search depth when inspecting large subtrees by their verified IDs. */
+export function* deckIdQueries(ids: number[]) {
+  for (let i = 0; i < ids.length; i += 100) {
+    yield ids.slice(i, i + 100).map((id) => `did:${id}`).join(" OR ");
+  }
+}
+
+function deckTotals(decks: string[], ankiFetch: AnkiFetch) {
+  return ankiFetch<Record<string, { total_in_deck: number }>>("getDeckStats", { decks });
+}
+
+async function verifyCardDeck(cards: number[], deck: string, ankiFetch: AnkiFetch) {
+  if (cards.length === 0) return;
+  const groups = await ankiFetch<Record<string, number[]>>("getDecks", { cards });
+  const found = new Set(groups[deck]);
+  if (Object.keys(groups).length !== 1 || found.size !== cards.length ||
+      cards.some((id) => !found.has(id))) {
+    throw new Error(`Couldn't verify card placement in "${deck}". Check both decks.`);
+  }
 }

@@ -59,6 +59,8 @@ export interface CardInfo {
   type?: number;
   /** Queue: -1 suspended, 0 new, 1 learning, 2 review, 3 day-learning. */
   queue?: number;
+  /** User flag in the low three bits. */
+  flags?: number;
   /** Current interval in days (negative values are seconds, for sub-day steps). */
   interval?: number;
   /** Total reviews so far. */

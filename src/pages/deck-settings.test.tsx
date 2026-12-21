@@ -29,7 +29,7 @@ vi.mock("@/lib/anki-fetch", () => ({
       if (action === "getDeckConfig") return { ...configFor(params.deck!) };
       if (action === "saveDeckConfig") {
         presets.byId[params.config!.id as number] = { ...params.config! };
-        return null;
+        return true;
       }
       return undefined;
     },
