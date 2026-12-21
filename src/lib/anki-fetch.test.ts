@@ -1,3 +1,4 @@
+import { deferred } from "@/test/deferred";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { fetchCardFlags } from "./flags";
 import {
@@ -440,7 +441,7 @@ describe("request scheduling", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("reserves foreground capacity and drops queued reads when a card disappears", async () => {
-    const gate = Promise.withResolvers<void>();
+    const gate = deferred<void>();
     const actions: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (_url, init) => {
       const { action } = JSON.parse(init.body);

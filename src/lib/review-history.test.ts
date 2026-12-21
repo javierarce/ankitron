@@ -1,3 +1,4 @@
+import { deferred } from "@/test/deferred";
 import { afterEach, expect, it, vi } from "vitest";
 import { ankiFetch, ankiMulti } from "./anki-fetch";
 import { ownsReviewer } from "./anki-launch";
@@ -135,7 +136,7 @@ it("reports a foreign card still served after the single queue rebuild", async (
 it("bounds verification of a lost grade even while the history read is stuck", async () => {
   vi.useFakeTimers();
   const { calls, state } = reviewer();
-  const gate = Promise.withResolvers<void>();
+  const gate = deferred<void>();
   state.drop = true;
   state.stalled = gate.promise;
   const check = expect(gradeCard(card, 3)).rejects.toThrow(/verify whether/);

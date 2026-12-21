@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import { deferred } from "@/test/deferred";
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 import {
   render,
@@ -630,7 +631,7 @@ describe("DeckDetailPage background refresh", () => {
 it("discards a late background refresh from a different deck", async () => {
   const { applySync } = renderPage();
   await screen.findByText("Front 1");
-  const old = Promise.withResolvers<number[]>();
+  const old = deferred<number[]>();
   vi.mocked(ankiFetch).mockReturnValueOnce(old.promise);
   syncMock.value = { ...syncMock.value, refreshedAt: 123 };
   applySync();
@@ -656,7 +657,7 @@ it("returns home from a deleted reserved deck without a redirect", async () => {
 it("retains a concurrent deletion when a flag write interrupts a full refresh", async () => {
   const { applySync } = renderPage();
   const row = (await screen.findByText("Front 1")).closest<HTMLElement>("[data-note-id]")!;
-  const old = Promise.withResolvers<void>();
+  const old = deferred<void>();
   gate.notes = old.promise;
   syncMock.value = { ...syncMock.value, refreshedAt: 123 };
   applySync();
