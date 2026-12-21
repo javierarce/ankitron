@@ -60,7 +60,7 @@ export function useCardListShortcuts({
 }: CardListShortcutsOptions) {
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (!enabled) return;
+      if (!enabled || e.defaultPrevented || e.isComposing) return;
       // A modal overlay above the list (e.g. the command palette) holds the
       // scroll lock; don't let list shortcuts fire behind it.
       if (isScrollLocked()) return;
@@ -122,10 +122,10 @@ export function useCardListShortcuts({
         // Only toggle the focused row. Falling back to the hovered row would
         // hijack Space-to-scroll for mouse users, since the cursor usually
         // rests over the list while reading.
-        const row = target?.closest("[data-note-id]") as HTMLElement | null;
-        if (row) {
+        if (target?.matches?.("[data-note-id]")) {
           e.preventDefault();
-          const id = Number(row.dataset.noteId);
+          if (e.repeat) return;
+          const id = Number(target.dataset.noteId);
           toggleSelected(id);
           setAnchor(id);
         }

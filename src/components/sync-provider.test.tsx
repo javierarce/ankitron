@@ -74,7 +74,7 @@ function Consumer({ pageLoadAtFirst = false }: { pageLoadAtFirst?: boolean }) {
     syncedAt,
     refreshedAt,
     registerPageLoad,
-    noteSyncAttempt,
+    syncAfterReview,
     reconnect,
     refresh,
     failure,
@@ -90,7 +90,7 @@ function Consumer({ pageLoadAtFirst = false }: { pageLoadAtFirst?: boolean }) {
       <span data-testid="failure">{failure?.kind ?? "none"}</span>
       <button onClick={() => setLoading(false)}>release</button>
       {/* Stands in for the study page reporting its end-of-session sync. */}
-      <button onClick={noteSyncAttempt}>note sync</button>
+      <button onClick={() => syncAfterReview()}>note sync</button>
       {/* Stands in for Settings' Reconnect button. */}
       <button onClick={reconnect}>reconnect</button>
       {/* Stands in for Cmd+R / the command palette's Refresh item. */}
@@ -119,10 +119,6 @@ beforeEach(() => {
   });
 });
 
-// The failure pill is suppressed until a sync has succeeded on this install
-// (a fresh, never-configured install always fails its launch sync — see
-// SYNCED_BEFORE_KEY in sync-provider.tsx). Tests that assert the pill mark
-// the install as previously synced first.
 function markSyncedBefore() {
   localStorage.setItem("ankitron.hasSyncedBefore", "1");
 }
@@ -150,6 +146,16 @@ describe("SyncProvider", () => {
     );
     // syncedAt bumps so pages know to refetch.
     expect(screen.getByTestId("synced").textContent).toBe("1");
+  });
+
+  it.each([
+    ["sync: auth not configured", false],
+    ["offline", true],
+    ["wrong password", true],
+  ] as const)("handles a first-launch failure (%s)", async (error, visible) => {
+    renderWithRouter(<SyncProvider><Consumer /></SyncProvider>);
+    await act(async () => { controls.reject?.(error); });
+    expect(!!screen.queryByTitle(/Open Settings/)).toBe(visible);
   });
 
   it("surfaces a failed sync and opens Settings when the pill is clicked", async () => {
@@ -374,27 +380,35 @@ describe("SyncProvider staleness refresh", () => {
     expect(screen.getByTestId("synced").textContent).toBe("1");
   });
 
-  it("counts a sync run outside the provider, so study's doesn't get doubled", async () => {
+  it("refreshes the cache and staleness clock after a study sync", async () => {
     await mountSynced();
-
-    // A long session: study runs its own end-of-session sync and reports it.
     await act(async () => {
       await vi.advanceTimersByTimeAsync(STALE_AFTER_MS - 60_000);
       screen.getByText("note sync").click();
+      controls.resolve?.();
     });
-
-    // Leaving the session, the clock now reads from study's sync — not from
-    // before the session — so no duplicate round trip lands on top of it.
+    expect(screen.getByTestId("synced").textContent).toBe("2");
     await act(async () => {
       await vi.advanceTimersByTimeAsync(5 * 60 * 1000);
     });
-    expect(syncCollection).toHaveBeenCalledTimes(1);
-
-    // The threshold still applies from that point on.
+    expect(syncCollection).toHaveBeenCalledTimes(2);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(STALE_AFTER_MS);
     });
+    expect(syncCollection).toHaveBeenCalledTimes(3);
+  });
+
+  it("queues a completed review behind a launch sync", async () => {
+    renderWithRouter(<SyncProvider><Consumer /></SyncProvider>, "/decks/D/study");
+    await act(async () => {
+      screen.getByText("note sync").click();
+      expect(syncCollection).toHaveBeenCalledTimes(1);
+      controls.resolve?.();
+    });
     expect(syncCollection).toHaveBeenCalledTimes(2);
+    await act(async () => { controls.reject?.("offline"); });
+    expect(screen.getByTestId("failure").textContent).toBe("network");
+    expect(screen.queryByText("AnkiWeb unreachable")).toBeNull();
   });
 
   it("holds off while a study session is in progress", async () => {

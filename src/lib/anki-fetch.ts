@@ -1,3 +1,4 @@
+import { deckQuery } from "./deck";
 import { clearStatsCache } from "./stats/cache";
 import { FULL_SYNC_MESSAGE } from "./sync-error";
 import { AnkiResponse, DeckStats, DueCounts } from "./types";
@@ -247,7 +248,7 @@ export async function fetchAllNoteCounts(
 export async function fetchNoteCount(deckName: string): Promise<number> {
   try {
     const ids = await ankiFetch<number[]>("findNotes", {
-      query: `deck:"${deckName}"`,
+      query: deckQuery(deckName),
     });
     return ids.length;
   } catch {

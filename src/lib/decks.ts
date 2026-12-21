@@ -37,7 +37,8 @@ export async function deleteDecks(
 
 /**
  * Raw getDeckStats for `decks`, keyed by deck id with leaf-only names (see
- * DeckStats). Counts are subtree-inclusive. Most callers want the friendlier
+ * DeckStats). Due counts include subdecks, total_in_deck counts direct cards.
+ * Most callers want the friendlier
  * fetchDueCount/fetchAllDueCounts wrappers in ./anki-fetch instead; this is
  * for call sites that aggregate the stats themselves.
  */

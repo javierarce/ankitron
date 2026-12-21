@@ -12,6 +12,7 @@ import {
   compareDeckPaths,
   deckLeaf,
   deckParent,
+  deckQuery,
   formatDeckPath,
   isCardInDeck,
   joinDeck,
@@ -29,7 +30,7 @@ import type { Note, DueCounts } from "@/lib/types";
 // (spinner-backed) load and the silent post-edit refresh stay in sync.
 async function fetchDeckData(deckName: string) {
   const [noteIds, allDeckNames] = await Promise.all([
-    findNoteIds(`deck:"${deckName}"`),
+    findNoteIds(deckQuery(deckName)),
     fetchDeckNames(),
   ]);
 

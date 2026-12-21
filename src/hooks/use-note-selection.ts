@@ -6,7 +6,8 @@
 
 import {
   useCallback,
-  useEffect,
+  useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -31,6 +32,16 @@ export function focusedNoteRow(): HTMLElement | null {
 
 export function useNoteSelection(filteredNotes: Note[]) {
   const [selectedIds, setSelectedIds] = useState<Set<number>>(() => new Set());
+  // Prune hidden selections before committing the new view. Clearing a
+  // filter must not silently select those notes again.
+  const selectedNotes = useMemo(
+    () => selectedIds.size ? filteredNotes.filter((n) => selectedIds.has(n.noteId)) : [],
+    [filteredNotes, selectedIds],
+  );
+  if (selectedNotes.length < selectedIds.size) {
+    setSelectedIds(new Set(selectedNotes.map((n) => n.noteId)));
+  }
+
   // The last note clicked/toggled, used as the anchor for Shift+click ranges.
   const lastSelectedRef = useRef<number | null>(null);
 
@@ -38,7 +49,7 @@ export function useNoteSelection(filteredNotes: Note[]) {
   // selection), so those handlers stay identity-stable across selection
   // changes.
   const selectedIdsRef = useRef(selectedIds);
-  useEffect(() => {
+  useLayoutEffect(() => {
     selectedIdsRef.current = selectedIds;
   });
 
@@ -118,22 +129,17 @@ export function useNoteSelection(filteredNotes: Note[]) {
   /** The current selection, read at event time (e.g. drag start). */
   const getSelectedIds = useCallback(() => selectedIdsRef.current, []);
 
-  /**
-   * The keyboard shortcuts' targets: the selection in display order (read from
-   * the DOM so it tracks the rendered list), or — with nothing selected — the
-   * focused row as a run of one.
-   */
+  // Keyboard actions use the same visible selection as the toolbar,
+  // falling back to the focused row only when nothing is selected.
   const targetNoteIds = useCallback((): number[] => {
-    const ids = visibleNoteRows()
-      .map((el) => Number(el.dataset.noteId))
-      .filter((id) => selectedIds.has(id));
-    if (ids.length > 0) return ids;
+    if (selectedNotes.length) return selectedNotes.map((n) => n.noteId);
     const focusedRow = focusedNoteRow();
     return focusedRow ? [Number(focusedRow.dataset.noteId)] : [];
-  }, [selectedIds]);
+  }, [selectedNotes]);
 
   return {
     selectedIds,
+    selectedNotes,
     toggleSelected,
     handleCheckboxClick,
     clearSelection,

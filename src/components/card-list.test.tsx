@@ -391,6 +391,42 @@ describe("CardList selection", () => {
     expect(selectedRows().map((el) => el.dataset.noteId)).toEqual(["2"]);
   });
 
+  it("drops hidden rows from bulk deletion and keeps them deselected after clearing search", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await user.click(checkboxIn(rowFor("Uno")));
+    await user.click(checkboxIn(rowFor("Dos")));
+    const search = screen.getByPlaceholderText("Search notes…");
+    await user.type(search, "dos");
+    expect(screen.getByText("1 note selected")).toBeTruthy();
+    await user.clear(search);
+    expect(selectedRows().map((el) => el.dataset.noteId)).toEqual(["2"]);
+    await user.click(screen.getByRole("button", { name: "Delete" }));
+    const dialog = screen.getByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: "Delete" }));
+    expect(ankiFetch).toHaveBeenCalledWith("deleteNotes", { notes: [2] });
+  });
+
+  it("removes all bulk actions when search hides the last selected row", async () => {
+    const user = userEvent.setup();
+    renderList();
+    await user.click(checkboxIn(rowFor("Uno")));
+    await user.type(screen.getByPlaceholderText("Search notes…"), "q9");
+    expect(screen.queryByText(/notes? selected/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
+  });
+
+  it("lets a nested checkbox handle Enter and Space without opening the editor", async () => {
+    const user = userEvent.setup();
+    renderList();
+    checkboxIn(rowFor("Uno")).focus();
+    await user.keyboard("{Enter}");
+    expect(screen.getByText("1 note selected")).toBeTruthy();
+    expect(screen.queryByTestId("stub-form")).toBeNull();
+    await user.keyboard(" ");
+    expect(selectedRows()).toEqual([]);
+  });
+
   it("shift-click extends the selection as a range in display order", async () => {
     const user = userEvent.setup();
     renderList();
@@ -503,9 +539,9 @@ describe("CardList bulk actions", () => {
     await user.click(checkboxIn(rowFor("Tres")));
     await user.click(screen.getByRole("button", { name: /^Suspend/ }));
 
-    // Card ids follow the notes prop order (1 before 3), not display order.
+    // The toolbar follows display order, just like keyboard actions.
     await waitFor(() =>
-      expect(ankiFetch).toHaveBeenCalledWith("suspend", { cards: [11, 13] }),
+      expect(ankiFetch).toHaveBeenCalledWith("suspend", { cards: [13, 11] }),
     );
   });
 });

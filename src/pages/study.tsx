@@ -11,7 +11,7 @@ import { CardForm } from "@/components/card-form";
 import { ConfirmDialog } from "@/components/confirm-dialog";
 import { Tooltip } from "@/components/tooltip";
 import { Spinner } from "@/components/spinner";
-import { fetchAllDueCounts, syncCollection } from "@/lib/anki-fetch";
+import { fetchAllDueCounts } from "@/lib/anki-fetch";
 import { fetchDeckAccuracyHistory } from "@/lib/session-history";
 import { fetchCardState } from "@/lib/cards";
 import { extractSoundFilenames } from "@/lib/audio";
@@ -25,8 +25,7 @@ import {
 import { fetchCardFlags, setNoteFlag } from "@/lib/flags";
 import { useToast } from "@/lib/toast-context";
 import { useSync } from "@/lib/sync-context";
-import { ensureAnkiRunning } from "@/lib/anki-launch";
-import { describeSyncFailure, type SyncFailure } from "@/lib/sync-error";
+import { isScrollLocked } from "@/hooks/use-scroll-lock";
 import {
   answerCard,
   resolveNoteForCard,
@@ -134,12 +133,7 @@ function StudyPage() {
   const [cardVisible, setCardVisible] = useState(false);
   // Fades the progress bar in once on mount, so it eases in rather than popping.
   const [barVisible, setBarVisible] = useState(false);
-  const [syncStatus, setSyncStatus] = useState<"idle" | "syncing" | "ok" | "error">("idle");
-  // Why the end-of-session sync failed, so the summary can say what went wrong
-  // (and offer the fix) instead of a bare "Sync failed."
-  const [syncFailure, setSyncFailure] = useState<SyncFailure | null>(null);
-  const [reconnecting, setReconnecting] = useState(false);
-  const { noteSyncAttempt } = useSync();
+  const { status: syncStatus, failure: syncFailure, syncAfterReview } = useSync();
   // Guards against overlapping reveal/answer transitions (e.g. mashing space).
   const transitioningRef = useRef(false);
   // Whether the flag was changed during the current card's review, so grading
@@ -272,7 +266,6 @@ function StudyPage() {
       return;
     }
     setAnswers((a) => a.slice(0, -1));
-    setSyncStatus("idle");
     // Fade the current card out while the queue is rebuilt and the undone card
     // is re-revealed, so the swap reads as a smooth transition rather than a snap.
     setCardVisible(false);
@@ -370,9 +363,10 @@ function StudyPage() {
 
   useEffect(() => {
     function handleKeyDown(e: KeyboardEvent) {
-      if (editingNote || showAddForm || pendingExit !== null) return;
+      if (e.defaultPrevented || e.isComposing || e.repeat || isScrollLocked() ||
+          transitioningRef.current || editingNote || showAddForm || pendingExit !== null) return;
       const tag = (e.target as HTMLElement)?.tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || (e.target as HTMLElement)?.isContentEditable) return;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (e.target as HTMLElement)?.isContentEditable) return;
       if (e.key === "a" && !e.metaKey && !e.ctrlKey && !e.altKey) {
         e.preventDefault();
         setShowAddForm(true);
@@ -403,54 +397,11 @@ function StudyPage() {
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [editingNote, showAddForm, pendingExit, deckName, requestExit, handleEdit, handleUndo, handleSetFlag, flag]);
 
-  // This sync stays the page's own rather than going through the provider: the
-  // summary offers an inline retry right where the failure is reported, and the
-  // provider's corner pill would only duplicate it. But the app-wide staleness
-  // clock still has to count it. The provider suppresses its poll while we're
-  // studying, so that clock is frozen for the session's whole duration — and
-  // any session *ending* more than the staleness window after the last provider
-  // sync (studying from minute 25 to minute 35 is enough) would otherwise draw
-  // a second, redundant sync the moment the user lands back on a deck page.
+  // The provider owns the request even if the user leaves the summary.
+  // Changes to its status must never start another attempt.
   useEffect(() => {
-    if (!completed || reviewed === 0 || syncStatus !== "idle") return;
-    let cancelled = false;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- this effect owns the sync state machine; the transition to "syncing" belongs with the request it starts
-    setSyncStatus("syncing");
-    (async () => {
-      try {
-        await syncCollection();
-        if (!cancelled) {
-          setSyncStatus("ok");
-        }
-      } catch (e) {
-        if (!cancelled) {
-          setSyncFailure(describeSyncFailure(e));
-          setSyncStatus("error");
-        }
-      } finally {
-        // Outside the cancelled guard: the request reached Anki either way, and
-        // that's what the clock is recording.
-        noteSyncAttempt();
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [completed, reviewed, syncStatus, noteSyncAttempt]);
-
-  // Retry from the summary. Dropping back to "idle" re-arms the effect above;
-  // when Anki itself is what went away, start it back up first — a plain retry
-  // would fail for exactly the same reason, which is what "pressing it again
-  // does nothing" looks like from the outside.
-  async function retrySync() {
-    if (syncFailure?.kind === "anki-unreachable") {
-      setReconnecting(true);
-      await ensureAnkiRunning();
-      setReconnecting(false);
-    }
-    setSyncFailure(null);
-    setSyncStatus("idle");
-  }
+    if (completed && reviewed > 0) syncAfterReview();
+  }, [completed, reviewed, syncAfterReview]);
 
   // Once the session ends, fetch this deck's recent accuracy for the summary's
   // trend sparkline. Waits only on the deck NAMES (not the full due snapshot),
@@ -771,21 +722,21 @@ function StudyPage() {
               No cards are due for review.
             </p>
           )}
-          {reviewed > 0 && syncStatus === "error" && (
+          {reviewed > 0 && syncStatus === "syncing" && (
+            <p className="mb-4 text-xs text-foreground/60">
+              {syncFailure?.kind === "anki-unreachable" ? "Reconnecting…" : "Syncing…"}
+            </p>
+          )}
+          {reviewed > 0 && syncStatus === "error" && syncFailure && (
             <div className="mb-4 flex flex-col items-center gap-2">
               <p className="max-w-sm text-center text-xs text-foreground/40">
-                {syncFailure?.message ?? "Sync failed."}
+                {syncFailure.message}
               </p>
               <button
-                onClick={retrySync}
-                disabled={reconnecting}
+                onClick={() => syncAfterReview(syncFailure.kind === "anki-unreachable")}
                 className="rounded-md border border-border px-3 py-1.5 text-xs text-foreground/70 transition-colors hover:bg-foreground/5 hover:text-foreground disabled:opacity-60"
               >
-                {reconnecting
-                  ? "Reconnecting…"
-                  : syncFailure?.kind === "anki-unreachable"
-                    ? "Reconnect"
-                    : "Retry sync"}
+                {syncFailure.kind === "anki-unreachable" ? "Reconnect" : "Retry sync"}
               </button>
             </div>
           )}

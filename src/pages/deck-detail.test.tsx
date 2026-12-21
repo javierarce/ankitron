@@ -84,7 +84,7 @@ const syncMock = vi.hoisted(() => ({
     refreshedAt: 0,
     sync: () => {},
     refresh: () => {},
-    noteSyncAttempt: () => {},
+    syncAfterReview: () => {},
     pageLoading: false,
     registerPageLoad: () => () => {},
   },
@@ -103,8 +103,14 @@ vi.mock("@/lib/anki-fetch", () => ({
           if (cards.includes(cid)) noteIds.push(nid);
         return noteIds;
       }
-      case "findCards":
-        return matchDeckQuery(params.query ?? "");
+      case "findCards": {
+        const deck = [...state.decks][Number(params.query?.slice(4)) - 1];
+        return [...state.cardDeck].filter(([, d]) => d === deck).map(([cid]) => cid);
+      }
+      case "getDeckStats":
+        return Object.fromEntries([...state.decks].map((name, i) => [
+          i + 1, { total_in_deck: [...state.cardDeck.values()].filter((d) => d === name).length },
+        ]));
       case "notesInfo":
         return (params.notes ?? []).map((nid: number) => ({
           noteId: nid,
@@ -139,13 +145,13 @@ vi.mock("@/lib/anki-fetch", () => ({
         return { id: 1 };
       case "createDeck":
         state.decks.add(params.deck!);
-        return 99;
+        return [...state.decks].indexOf(params.deck!) + 1;
       case "changeDeck":
         for (const cid of params.cards ?? [])
           state.cardDeck.set(cid, params.deck!);
         return null;
       case "setDeckConfigId":
-        return null;
+        return true;
       case "deleteDecks":
         if (gate.wait) await gate.wait;
         for (const d of params.decks ?? []) state.decks.delete(d);

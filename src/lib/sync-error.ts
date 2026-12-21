@@ -24,6 +24,8 @@ export type SyncFailureKind =
 
 export interface SyncFailure {
   kind: SyncFailureKind;
+  /** A fresh install with no AnkiWeb account can suppress the corner alert. */
+  unconfigured?: boolean;
   /** Short enough for the corner pill. */
   label: string;
   /** A sentence or two: what happened, and what fixes it. */
@@ -109,10 +111,12 @@ export function describeSyncFailure(err: unknown): SyncFailure {
     // Signing in needs Anki's own window, which can't be opened alongside the
     // headless copy Ankitron is holding the collection with — so every route
     // through here starts by quitting Ankitron, exactly like the full sync.
+    const unconfigured = AUTH_MISSING.test(raw);
     return {
       kind: "auth",
+      unconfigured,
       label: "AnkiWeb sign-in needed",
-      message: AUTH_MISSING.test(raw)
+      message: unconfigured
         ? "Anki has no AnkiWeb account set up, so there's nothing to sync " +
           "with. Quit Ankitron, open Anki and sign in under Preferences → " +
           "Syncing, then reopen Ankitron."

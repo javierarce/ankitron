@@ -2,6 +2,7 @@
 // backend (operator) queries with their debounced caches, the autocomplete
 // vocabulary, and the persisted sort choice.
 
+import { deckQuery } from "@/lib/deck";
 import { useEffect, useMemo, useState } from "react";
 import type { Note } from "@/lib/types";
 import {
@@ -165,7 +166,7 @@ export function useNoteSearch({
     const key = contextQ;
     let cancelled = false;
     const handle = setTimeout(() => {
-      findNoteIds(`deck:"${deckName}" (${key})`)
+      findNoteIds(`${deckQuery(deckName)} (${key})`)
         .then((ids) => !cancelled && setContextResult({ key, ids: new Set(ids) }))
         .catch(() => !cancelled && setContextResult({ key, ids: new Set() }));
     }, 150);
@@ -184,7 +185,7 @@ export function useNoteSearch({
     const key = effective;
     let cancelled = false;
     const handle = setTimeout(() => {
-      findNoteIds(`deck:"${deckName}" (${key})`)
+      findNoteIds(`${deckQuery(deckName)} (${key})`)
         .then((ids) => !cancelled && setBackendResult({ key, ids: new Set(ids) }))
         .catch(() => !cancelled && setBackendResult({ key, ids: new Set() }));
     }, 150);

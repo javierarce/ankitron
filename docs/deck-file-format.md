@@ -148,15 +148,16 @@ Save this as something like `spanish.json` and import it from Ankitron.
 
 ## How import handles existing cards
 
-- **New notes** (no `noteId`) are always added.
-- **Notes with a `noteId`** that already exists in Anki are updated in place.
-  When you create cards by hand, leave `noteId` out so every note
-  is treated as new.
-- **Tags are merged**, not replaced — importing never removes tags a note
-  already has in Anki.
-- **Stale-edit guard:** when updating an existing note, if its copy in Anki was
-  changed more recently than the export (`mod` timestamp), Ankitron skips it to
-  avoid clobbering your edits, and reports it. You can choose **Overwrite
-  anyway** to force the update. This only matters for re-imports of files that
-  Ankitron exported; hand-written files generally have no `noteId`/`mod` and are
-  simply added.
+- Leave out `noteId` when creating new notes by hand. Each ID in a file must
+  be a unique positive integer. Field values and tags must be strings.
+- Importing into a new or different deck adds notes and ignores source IDs.
+  Duplicate notes in the target deck are skipped.
+- When importing back into the original deck, Ankitron checks that the note
+  type matches, the imported fields exist and every card belongs to that
+  deck or a subdeck. It reports conflicts and leaves those notes alone.
+  An ID that no longer exists is treated as a new note.
+- Updates merge tags and preserve existing tags, including `leech` and `marked`.
+- If the live note is newer or either modification time (`mod`) is missing,
+  Ankitron asks before overwriting. **Overwrite anyway** retries only those
+  notes. If a note changes, moves or disappears while the confirmation is
+  open, Ankitron skips it and reports the conflict.

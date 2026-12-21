@@ -531,7 +531,7 @@ async function handleAction(
           new_count: due.filter((n) => n.state === "new").length,
           learn_count: due.filter((n) => n.state === "learn").length,
           review_count: due.filter((n) => n.state === "review").length,
-          total_in_deck: notesInSubtree(name).length,
+          total_in_deck: NOTES.filter((n) => n.deckName === name).length,
         };
       }
       return out;
@@ -595,9 +595,10 @@ async function handleAction(
       // (see demoForecastIds); everything else goes to the query evaluator.
       const forecast = demoForecastIds(query);
       if (forecast) return forecast;
-      // The evaluator honours the `-deck:"X::*"` exclusion a rename uses to
-      // grab only a deck's OWN cards, without which moving a deck with subdecks
-      // would flatten them.
+      if (/^did:\d+$/.test(query)) {
+        const id = Number(query.slice(4));
+        return NOTES.filter((n) => deckId(n.deckName) === id).map((n) => cardIdOf(n.noteId));
+      }
       return notesMatchingSearch(NOTES, query).map((n) => cardIdOf(n.noteId));
     }
 
@@ -847,8 +848,9 @@ async function handleAction(
     case "createModel":
     case "updateModelTemplates":
     case "saveDeckConfig":
-    case "setDeckConfigId":
       return null;
+    case "setDeckConfigId":
+      return true;
 
     case "deleteDecks": {
       // Remove each named deck and its subtree from the registry. renameDeck

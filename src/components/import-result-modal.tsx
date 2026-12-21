@@ -18,7 +18,7 @@ export function ImportResultModal({
   onClose: () => void;
   errorTitle?: string;
 }) {
-  const staleSkipped = result?.staleSkipped ?? 0;
+  const staleSkipped = result?.stale.length ?? 0;
   return (
     <ModalDialog
       title={error ? errorTitle : "Import complete"}
@@ -53,7 +53,7 @@ export function ImportResultModal({
           {staleSkipped > 0 && (
             <p>
               {staleSkipped} note{staleSkipped === 1 ? " was" : "s were"} not
-              updated because the copy in Anki is newer than this export.
+              updated because the copy in Anki is newer or its age could not be verified.
               Overwriting replaces {staleSkipped === 1 ? "it" : "them"} with
               the file&apos;s version, discarding any edits made in Anki
               since the export.

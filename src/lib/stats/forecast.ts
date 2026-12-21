@@ -10,6 +10,7 @@
 // arrival is governed by the deck's daily new limit rather than a due date.
 // Label the chart "reviews due" so this doesn't read as a bug.
 
+import { deckQuery } from "../deck";
 import { ankiMulti } from "../anki-fetch";
 import { isGraded, REVLOG_TYPE, type RevlogEntry } from "./revlog";
 
@@ -64,7 +65,7 @@ export function forecastQuery(dayOffset: number, deckName?: string): string {
   // user actually faces when they open the app — not a separate number they
   // have to add on themselves.
   const due = dayOffset === 0 ? "prop:due<=0" : `prop:due=${dayOffset}`;
-  const scope = deckName ? `deck:"${deckName}" ` : "";
+  const scope = deckName ? `${deckQuery(deckName)} ` : "";
   return `${scope}${due} -is:suspended`;
 }
 

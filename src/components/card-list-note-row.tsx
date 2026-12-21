@@ -255,7 +255,7 @@ export const NoteRow = memo(function NoteRow({
       onDragEnd={onDragEnd}
       onClick={() => onOpen(note)}
       onKeyDown={(e) => {
-        if (e.key === "Enter") {
+        if (e.target === e.currentTarget && e.key === "Enter") {
           e.preventDefault();
           onOpen(note);
         }

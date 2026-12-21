@@ -71,7 +71,8 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [refreshedAt, setRefreshedAt] = useState(0);
   const [pageLoads, setPageLoads] = useState(0);
   const [syncedBefore, setSyncedBefore] = useState(readSyncedBefore);
-  const inFlight = useRef(false);
+  const inFlight = useRef<Promise<void> | null>(null);
+  const [inline, setInline] = useState(false);
   // When the last sync attempt finished, successful or not, as the clock reads
   // it — a failed attempt still means we just asked, so a broken connection
   // can't turn every focus event into another doomed request.
@@ -95,14 +96,12 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   //   restartAnki — bring Anki back up before trying (see `reconnect`).
   //   minVisible — hold the in-flight state long enough to be seen (see
   //     MIN_VISIBLE_SYNC_MS); only for syncs the user pressed.
-  const run = useCallback(
+  const performSync = useCallback(
     async ({
       refreshOnFailure = false,
       restartAnki = false,
       minVisible = false,
     } = {}) => {
-      if (inFlight.current) return;
-      inFlight.current = true;
       setStatus("syncing");
       // Deliberately no `setFailure(null)` here: the previous failure stays put
       // until this attempt resolves. "syncing" already says an attempt is in
@@ -152,15 +151,30 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       }
 
       lastAttemptAt.current = Date.now();
-      inFlight.current = false;
     },
     [],
   );
 
-  // Everything the user can press acknowledges the press — `refresh` included,
-  // since it's what Cmd+R and the command palette's Refresh item call. Only the
-  // two the app runs by itself (the launch sync, the staleness catch-up) skip
-  // it: there's nobody waiting on them to look like they did something.
+  // A launch or manual sync may have started before the last grade. In
+  // that case run one more sync after it finishes to include the new review.
+  const run = useCallback(
+    (options: Parameters<typeof performSync>[0] = {}, afterReview = false) => {
+      if (inFlight.current) return;
+      setInline(afterReview);
+      inFlight.current = performSync(options).finally(() => {
+        inFlight.current = null;
+      });
+    },
+    [performSync],
+  );
+
+  const syncAfterReview = useCallback((restartAnki = false) => {
+    const start = () => run({ restartAnki }, true);
+    if (inFlight.current) void inFlight.current.then(start);
+    else start();
+  }, [run]);
+
+  // Keep the indicator visible long enough to acknowledge manual actions.
   const sync = useCallback(() => void run({ minVisible: true }), [run]);
   const reconnect = useCallback(
     () => void run({ restartAnki: true, minVisible: true }),
@@ -175,9 +189,6 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     [run],
   );
   const launchSync = useCallback(() => void run(), [run]);
-  const noteSyncAttempt = useCallback(() => {
-    lastAttemptAt.current = Date.now();
-  }, []);
 
   // Kick off the launch sync once the provider mounts (it only mounts after
   // Anki is reachable, see Layout). Only auto-sync inside Tauri — in browser
@@ -185,11 +196,10 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   // Settings button) still runs everywhere.
   useEffect(() => {
     if (!isTauri) return;
-    // eslint-disable-next-line react-hooks/set-state-in-effect -- launchSync() owns the status state machine; the "syncing" transition belongs with the request it starts
     launchSync();
   }, [launchSync]);
 
-  // Mid-review the study page runs its own sync when the session ends, and a
+  // Study requests a sync when the session ends. A background
   // sync landing mid-session can reschedule the very cards the session is
   // holding. It doesn't read `refreshedAt` either, and leaving it remounts the
   // pages that do — so an auto-refresh there is all cost and no benefit.
@@ -264,7 +274,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       sync,
       reconnect,
       refresh,
-      noteSyncAttempt,
+      syncAfterReview,
       pageLoading,
       registerPageLoad,
     }),
@@ -276,7 +286,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
       sync,
       reconnect,
       refresh,
-      noteSyncAttempt,
+      syncAfterReview,
       pageLoading,
       registerPageLoad,
     ],
@@ -286,7 +296,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     <SyncContext.Provider value={value}>
       {children}
       <SyncIndicator
-        status={status}
+        status={studying && inline ? "idle" : status}
         failure={failure}
         pageLoading={pageLoading}
         syncedBefore={syncedBefore}
@@ -315,10 +325,9 @@ function SyncIndicator({
   // can't communicate a failed sync.
   if (status === "syncing" && pageLoading) return null;
 
-  // Suppress the failure pill until sync has worked at least once here: on a
-  // fresh, never-configured install the launch sync always fails, and a red
-  // alert the user can do nothing about just sours first impressions.
-  if (status === "error" && !syncedBefore) return null;
+  // A new installation may have no account. Connection and credential
+  // failures still need attention, even before the first successful sync.
+  if (status === "error" && !syncedBefore && failure?.unconfigured) return null;
 
   if (status === "error") {
     return (

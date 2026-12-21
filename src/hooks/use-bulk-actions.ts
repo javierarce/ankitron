@@ -58,7 +58,7 @@ export function useBulkActions({
   const [deletingNote, setDeletingNote] = useState<Note | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
-  const [bulkDeleteOpen, setBulkDeleteOpen] = useState(false);
+  const [bulkDeleteNotes, setBulkDeleteNotes] = useState<Note[] | null>(null);
   // The notes a pending Forget would reset (null = no confirmation open). Held
   // as notes rather than a boolean because Forget runs from both the row menu
   // and the selection, and the dialog names how many it's about to affect.
@@ -260,15 +260,15 @@ export function useBulkActions({
   }
 
   async function handleBulkDelete() {
-    if (selectedNotes.length === 0) return;
+    if (!bulkDeleteNotes?.length) return;
     setBulkDeleting(true);
     try {
-      await deleteNotes(selectedNotes.map((n) => n.noteId));
-      setBulkDeleteOpen(false);
+      await deleteNotes(bulkDeleteNotes.map((n) => n.noteId));
+      setBulkDeleteNotes(null);
       clearSelection();
       refreshAfterChange();
     } catch (err) {
-      setBulkDeleteOpen(false);
+      setBulkDeleteNotes(null);
       toast.error(
         failureMessage(
           err,
@@ -403,8 +403,8 @@ export function useBulkActions({
     setDeletingNote,
     deleting,
     handleDelete,
-    bulkDeleteOpen,
-    setBulkDeleteOpen,
+    bulkDeleteNotes,
+    setBulkDeleteNotes,
     bulkDeleting,
     handleBulkDelete,
     forgettingNotes,

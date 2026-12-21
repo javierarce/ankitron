@@ -264,15 +264,16 @@ export function StudyCard({
     function handleKeyDown(e: KeyboardEvent) {
       // Inert while answering, or while an overlay (card editor, confirm
       // dialog, command palette) is up over the card.
-      if (answering || isScrollLocked()) return;
-      const target = e.target as HTMLElement | null;
-      const tag = target?.tagName;
-      const inEditable = tag === "INPUT" || tag === "TEXTAREA" || target?.isContentEditable;
+      if (answering || isScrollLocked() || e.defaultPrevented || e.isComposing || e.repeat) return;
+      const target = e.target;
+      // Preserve native keyboard activation (especially Space on Fail).
+      if (target instanceof HTMLElement && (target.isContentEditable ||
+          target.closest("input, textarea, select, button, a[href], summary, [role=button]"))) return;
       // Reveal/grade keys are single-key shortcuts; a held modifier means the
       // user meant something else (e.g. Cmd+1/Cmd+2 nav), not a grade.
       const plainKey = !e.metaKey && !e.ctrlKey && !e.altKey;
 
-      if (e.key === "r" && plainKey && !inEditable) {
+      if (e.key === "r" && plainKey) {
         e.preventDefault();
         const files = isRevealed
           ? audio.answerFiles.length
@@ -284,7 +285,7 @@ export function StudyCard({
       }
 
       // Suspend the current note, available before or after reveal.
-      if (e.key === "s" && plainKey && !inEditable) {
+      if (e.key === "s" && plainKey) {
         e.preventDefault();
         onSuspend();
         return;
@@ -293,14 +294,11 @@ export function StudyCard({
       if (!plainKey) return;
 
       if (!isRevealed) {
-        if (inEditable) return;
         if (e.key === " " || e.key === "1" || e.key === "2") {
           e.preventDefault();
           onReveal();
         }
       } else {
-        // Allow grading keys even if the (now-disabled) input was last focused.
-        if (inEditable && tag !== "INPUT") return;
         if (e.key === "1") {
           e.preventDefault();
           onAnswer(1);
@@ -418,7 +416,8 @@ export function StudyCard({
                   onClear={() => setTypedValue("")}
                   clearLabel="Clear answer"
                   onKeyDown={(e) => {
-                    if (e.key === "Enter") {
+                    if (e.key === "Enter" && !e.repeat && !e.defaultPrevented &&
+                        !e.nativeEvent.isComposing && !answering && !isScrollLocked()) {
                       e.preventDefault();
                       handleSubmitTyped();
                     }
