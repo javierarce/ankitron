@@ -251,12 +251,8 @@ export async function isCollectionEmpty(): Promise<boolean> {
 }
 
 /**
- * Due counts for many decks in a single round trip. getDeckStats accepts every
- * deck at once and returns a map keyed by deck id; each entry's `name` is only
- * the leaf, so we resolve ids back to full deck paths via deckNamesAndIds. This
- * replaces a per-deck fan-out — since AnkiConnect serialises requests on Anki's
- * main thread, that grew linearly with the number of decks; this stays at two
- * requests no matter how many decks (or subdecks) exist.
+ * Resolve the id-keyed scheduler tree against full paths in two requests.
+ * Anki may omit its hidden Default deck, which needs one extra check.
  */
 export async function fetchAllDueCounts(
   deckNames: string[],
@@ -266,13 +262,20 @@ export async function fetchAllDueCounts(
     ankiFetch<Record<string, DeckStats>>("getDeckStats", { decks: deckNames }),
     ankiFetch<Record<string, number>>("deckNamesAndIds"),
   ]);
-  // Every deck must be accounted for before a caller can claim nothing is due.
-  return Object.fromEntries(deckNames.map((name) => {
+  // Anki hides its empty built-in deck (ID 1, possibly renamed) from
+  // the scheduler tree. Verify the whole subtree before inferring zero.
+  const counts: Record<string, DueCounts> = Object.create(null);
+  for (const name of deckNames) {
     const id = namesAndIds[name];
     const row = stats[id];
+    if (id === 1 && row === undefined && await fetchNoteCount(name) === 0) {
+      counts[name] = { new: 0, learn: 0, review: 0 };
+      continue;
+    }
     if (!Number.isSafeInteger(id) || id <= 0 || row?.deck_id !== id) {
       throw new Error(`Missing deck stats for "${name}".`);
     }
-    return [name, readDueCounts(row)];
-  }));
+    counts[name] = readDueCounts(row);
+  }
+  return counts;
 }

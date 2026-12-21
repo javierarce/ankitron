@@ -332,14 +332,24 @@ describe("fetchAllDueCounts", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it.each([{}, { 1: { deck_id: 1, new_count: 0, learn_count: 0 } }])(
+  it.each([{}, { 2: { deck_id: 2, new_count: 0, learn_count: 0 } }])(
     "rejects incomplete stats %o", async (stats) => {
       vi.mocked(globalThis.fetch)
         .mockResolvedValueOnce(Response.json({ result: stats, error: null }))
-        .mockResolvedValueOnce(Response.json({ result: { Spanish: 1 }, error: null }));
+        .mockResolvedValueOnce(Response.json({ result: { Spanish: 2 }, error: null }));
       await expect(fetchAllDueCounts(["Spanish"])).rejects.toThrow();
     },
   );
+
+  it.each([{ ids: [] }, { ids: [42] }])("checks the hidden built-in deck independently (%j)", async ({ ids }) => {
+    const mock = vi.mocked(globalThis.fetch);
+    mock.mockResolvedValueOnce(Response.json({ result: {}, error: null }))
+      .mockResolvedValueOnce(Response.json({ result: { Default: 1 }, error: null }))
+      .mockResolvedValueOnce(Response.json({ result: ids, error: null }));
+    const counts = fetchAllDueCounts(["Default"]);
+    if (ids.length) await expect(counts).rejects.toThrow(/Missing deck stats/);
+    else await expect(counts).resolves.toEqual({ Default: { new: 0, learn: 0, review: 0 } });
+  });
 
   it("rejects on stats failure", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
