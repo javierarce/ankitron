@@ -181,7 +181,7 @@ vi.mock("@/components/card-form", () => ({
 }));
 
 import { DeckDetailPage } from "./deck-detail";
-import { ankiFetch } from "@/lib/anki-fetch";
+import { ankiFetch, fetchAllDueCounts } from "@/lib/anki-fetch";
 
 const store = new Map<string, string>();
 Object.defineProperty(window, "localStorage", {
@@ -548,6 +548,17 @@ describe("DeckDetailPage header menu", () => {
 // The deck page is the one most likely to be left open overnight, so it has to
 // follow the app-wide staleness refresh (see SyncProvider) rather than sitting
 // on the data it fetched when it mounted.
+it("keeps Study available on failed counts until a retry confirms zero", async () => {
+  vi.mocked(fetchAllDueCounts)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValueOnce({ Spanish: { new: 0, learn: 0, review: 0 } });
+  renderPage();
+  const retry = await screen.findByText("Retry");
+  expect(screen.getByRole("link", { name: "Study" })).toBeTruthy();
+  await userEvent.setup().click(retry);
+  expect(await screen.findByText("No cards due")).toBeTruthy();
+});
+
 describe("DeckDetailPage background refresh", () => {
   it("re-reads the deck when the app refreshes, without blanking the list", async () => {
     const { applySync } = renderPage();

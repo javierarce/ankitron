@@ -197,11 +197,19 @@ export function DeckDetailPage() {
     if (loading) return registerPageLoad();
   }, [loading, registerPageLoad]);
 
+  const dueRequest = useRef(0);
+  const [countsUnavailable, setCountsUnavailable] = useState(false);
   const refreshDue = useCallback(async (subdeckList: string[]) => {
+    const request = ++dueRequest.current;
     try {
-      setDueByDeck(await fetchAllDueCounts([deckName, ...subdeckList]));
+      const counts = await fetchAllDueCounts([deckName, ...subdeckList]);
+      if (request !== dueRequest.current) return;
+      setDueByDeck(counts);
+      setCountsUnavailable(false);
     } catch {
-      // keep the previous counts
+      if (request !== dueRequest.current) return;
+      setDueByDeck({});
+      setCountsUnavailable(true);
     }
   }, [deckName]);
 
@@ -244,9 +252,9 @@ export function DeckDetailPage() {
       applyData(data);
       await refreshDue(data.subdecks);
     } catch {
-      // Keep the current view if a refresh fails; the user just acted on it.
+      await refreshDueForView();
     }
-  }, [deckName, notes, applyData, refreshDue]);
+  }, [deckName, notes, applyData, refreshDue, refreshDueForView]);
 
   // Pick up an app-wide refresh (SyncProvider's staleness policy, or the user's
   // own Cmd+R). This page is the one most likely to be left open overnight, and
@@ -419,11 +427,8 @@ export function DeckDetailPage() {
         isCardInDeck(noteDecks[n.noteId] ?? deckName, targetDeck),
       ).length
     : notes.length;
-  const targetSubdecks = scopedDeck
-    ? subdecksOf(subdecks, targetDeck)
-    : subdecks;
-  const due = dueByDeck[targetDeck] ?? { new: 0, learn: 0, review: 0 };
-  const totalDue = due.new + due.learn + due.review;
+  const due = dueByDeck[targetDeck];
+  const canStudy = !due || due.new + due.learn + due.review > 0;
   const studyTo = `/decks/${encodedTarget}/study`;
 
   return (
@@ -494,7 +499,7 @@ export function DeckDetailPage() {
               Add note
               <kbd className="relative top-px font-sans text-[11px] leading-none text-foreground/30">A</kbd>
             </button>
-            {totalDue > 0 ? (
+            {canStudy ? (
               <Link
                 to={studyTo}
                 className="rounded-lg bg-foreground px-4 py-2 text-sm font-medium text-background"
@@ -513,10 +518,15 @@ export function DeckDetailPage() {
               deck={targetDeck}
               isOpenedDeck={!scopedDeck}
               noteCount={targetNoteCount}
-              subdeckCount={targetSubdecks.length}
             />
           </div>
         </div>
+        {countsUnavailable && (
+          <p role="alert" className="mt-2 text-sm text-foreground/60">
+            Due counts unavailable.{" "}
+            <button className="underline" onClick={refreshDueForView}>Retry</button>
+          </p>
+        )}
         {renameError && (
           <p className="mt-2 text-sm text-red-500">{renameError}</p>
         )}

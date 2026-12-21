@@ -5,7 +5,7 @@
 // real transport and is what pages and components import.
 
 import { ankiFetch } from "./anki-fetch";
-import { renameDeck as renameDeckVia, type DeckRename } from "./deck";
+import { deckQuery, isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
 import type { DeckStats } from "./types";
 
 /** Every deck name in the collection (full "::" paths), in Anki's order. */
@@ -20,6 +20,26 @@ export async function fetchDeckNames(): Promise<string[]> {
  */
 export async function createDeck(name: string): Promise<number> {
   return ankiFetch<number>("createDeck", { deck: name });
+}
+
+/** Capture the actual destructive target independently of cached list counts. */
+export async function inspectDeckDeletion(name: string) {
+  const [names, notes] = await Promise.all([
+    ankiFetch<Record<string, number>>("deckNamesAndIds"),
+    ankiFetch<number[]>("findNotes", { query: deckQuery(name) }),
+  ]);
+  const decks = Object.entries(names)
+    .filter(([path]) => isCardInDeck(path, name))
+    .sort(([a], [b]) => a.localeCompare(b));
+  if (!Object.hasOwn(names, name) || decks.some(([, id]) => !Number.isSafeInteger(id) || id <= 0) ||
+      !Array.isArray(notes) || !notes.every((id) => Number.isSafeInteger(id) && id > 0)) {
+    throw new Error("Could not verify the deck.");
+  }
+  return {
+    noteCount: notes.length,
+    subdeckCount: decks.length - 1,
+    signature: JSON.stringify([decks, notes.sort((a, b) => a - b)]),
+  };
 }
 
 /**

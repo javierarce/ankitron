@@ -279,12 +279,11 @@ describe("fetchDueCount", () => {
     expect(due).toEqual({ new: 5, learn: 3, review: 10 });
   });
 
-  it("returns zeros when the request fails", async () => {
+  it("rejects when the request fails", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch.mockRejectedValueOnce(new Error("network error"));
 
-    const due = await fetchDueCount("Missing");
-    expect(due).toEqual({ new: 0, learn: 0, review: 0 });
+    await expect(fetchDueCount("Missing")).rejects.toThrow("network error");
   });
 });
 
@@ -333,22 +332,21 @@ describe("fetchAllDueCounts", () => {
     expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
-  it("returns zeroed counts for every deck when the stats request fails", async () => {
-    const mockFetch = vi.mocked(globalThis.fetch);
-    mockFetch.mockRejectedValue(new Error("network error"));
+  it.each([{}, { 1: { deck_id: 1, new_count: 0, learn_count: 0 } }])(
+    "rejects incomplete stats %o", async (stats) => {
+      vi.mocked(globalThis.fetch)
+        .mockResolvedValueOnce(Response.json({ result: stats, error: null }))
+        .mockResolvedValueOnce(Response.json({ result: { Spanish: 1 }, error: null }));
+      await expect(fetchAllDueCounts(["Spanish"])).rejects.toThrow();
+    },
+  );
 
-    const counts = await fetchAllDueCounts(["Spanish", "Spanish::Verbs"]);
-
-    expect(counts["Spanish"]).toEqual({ new: 0, learn: 0, review: 0 });
-    expect(counts["Spanish::Verbs"]).toEqual({ new: 0, learn: 0, review: 0 });
-  });
-
-  it("rejects on stats failure when throwOnError is set", async () => {
+  it("rejects on stats failure", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch.mockRejectedValue(new Error("network error"));
 
     await expect(
-      fetchAllDueCounts(["Spanish", "Spanish::Verbs"], { throwOnError: true }),
+      fetchAllDueCounts(["Spanish", "Spanish::Verbs"]),
     ).rejects.toThrow("network error");
   });
 });
@@ -410,7 +408,7 @@ describe("fetchAllNoteCounts", () => {
     expect(counts["Spanish::Verbs"]).toBe(2);
   });
 
-  it("returns 0 for a deck whose request fails, without failing the rest", async () => {
+  it("omits a deck whose request fails, without failing the rest", async () => {
     const mockFetch = vi.mocked(globalThis.fetch);
     mockFetch
       .mockResolvedValueOnce(
@@ -421,6 +419,6 @@ describe("fetchAllNoteCounts", () => {
     const counts = await fetchAllNoteCounts(["Spanish", "Spanish::Verbs"]);
 
     expect(counts["Spanish"]).toBe(2);
-    expect(counts["Spanish::Verbs"]).toBe(0);
+    expect(counts["Spanish::Verbs"]).toBeUndefined();
   });
 });

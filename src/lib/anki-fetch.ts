@@ -191,25 +191,19 @@ export async function reloadCollection(): Promise<void> {
   await ankiFetch("reloadCollection").catch(() => {});
 }
 
-/**
- * Fetch due counts for a single deck. AnkiConnect keys getDeckStats by
- * deck ID and returns only the leaf name, so fetching per-deck avoids
- * ambiguity when mapping results back to full deck paths.
- */
-export async function fetchDueCount(deckName: string): Promise<DueCounts> {
-  try {
-    const stats = await ankiFetch<Record<string, DeckStats>>("getDeckStats", {
-      decks: [deckName],
-    });
-    const s = Object.values(stats)[0];
-    return {
-      new: s?.new_count ?? 0,
-      learn: s?.learn_count ?? 0,
-      review: s?.review_count ?? 0,
-    };
-  } catch {
-    return { new: 0, learn: 0, review: 0 };
+function readDueCounts(stats: DeckStats | undefined): DueCounts {
+  if (!stats || ![stats.new_count, stats.learn_count, stats.review_count]
+    .every((n) => Number.isSafeInteger(n) && n >= 0)) {
+    throw new Error("Missing or invalid due counts from Anki.");
   }
+  return { new: stats.new_count, learn: stats.learn_count, review: stats.review_count };
+}
+
+export async function fetchDueCount(deckName: string): Promise<DueCounts> {
+  const stats = await ankiFetch<Record<string, DeckStats>>("getDeckStats", {
+    decks: [deckName],
+  });
+  return readDueCounts(Object.values(stats)[0]);
 }
 
 /**
@@ -227,51 +221,33 @@ export async function fetchAllNoteCounts(
 ): Promise<Record<string, number>> {
   // Leave one transport slot for interactive requests. Pull the next deck
   // only when a count finishes so navigation can stop the remaining work.
-  const counts: Record<string, number> = {};
+  const counts: Record<string, number> = Object.create(null);
   const decks = deckNames.values();
   async function countDecks() {
     for (const deck of decks) {
       signal?.throwIfAborted();
-      counts[deck] = await fetchNoteCount(deck);
+      try {
+        counts[deck] = await fetchNoteCount(deck);
+      } catch {
+        // Leave just this deck unknown. A failed read cannot establish zero.
+      }
     }
   }
   await Promise.all(Array.from({ length: MAX_IN_FLIGHT - 1 }, countDecks));
   return counts;
 }
 
-/**
- * Notes in a single deck, including its subdecks (`deck:` matches descendants).
- * Returns 0 on failure so a count never blocks or breaks the caller. Used both
- * by the bulk count above and, on demand, by the delete-deck confirmation when
- * it opens before the bulk counts have loaded.
- */
+/** Reject unavailable counts so callers can distinguish an empty deck. */
 export async function fetchNoteCount(deckName: string): Promise<number> {
-  try {
-    const ids = await ankiFetch<number[]>("findNotes", {
-      query: deckQuery(deckName),
-    });
-    return ids.length;
-  } catch {
-    return 0;
-  }
+  const ids = await ankiFetch<number[]>("findNotes", { query: deckQuery(deckName) });
+  if (!Array.isArray(ids)) throw new Error("Could not count notes.");
+  return ids.length;
 }
 
-/**
- * True when the whole collection holds no cards at all. Anki always ships an
- * empty "Default" deck, so "the user has no decks" never really happens — a
- * brand-new user has one empty deck instead. This is only called when nothing
- * is due, so it tells that genuinely empty collection apart from a user who has
- * simply finished everything for now. Any failure resolves to `false` so a
- * transient error never masquerades as "empty" and hides real decks behind the
- * onboarding screen.
- */
 export async function isCollectionEmpty(): Promise<boolean> {
-  try {
-    const ids = await ankiFetch<number[]>("findNotes", { query: "deck:*" });
-    return ids.length === 0;
-  } catch {
-    return false;
-  }
+  const ids = await ankiFetch<number[]>("findNotes", { query: "deck:*" });
+  if (!Array.isArray(ids)) throw new Error("Could not check the collection.");
+  return ids.length === 0;
 }
 
 /**
@@ -284,50 +260,19 @@ export async function isCollectionEmpty(): Promise<boolean> {
  */
 export async function fetchAllDueCounts(
   deckNames: string[],
-  // By default a failed stats request resolves to all-zero counts so callers
-  // that just render badges don't blank their page. Pass throwOnError when the
-  // caller needs to tell a genuine "everything is at zero" apart from a fetch
-  // failure (the Decks page gates its Study action on this distinction).
-  options?: { throwOnError?: boolean },
 ): Promise<Record<string, DueCounts>> {
-  // Zero-initialise so a missing entry (or an outright failure) leaves the deck
-  // list intact with blank counts rather than dropping rows.
-  const counts: Record<string, DueCounts> = {};
-  for (const deck of deckNames) {
-    counts[deck] = { new: 0, learn: 0, review: 0 };
-  }
-
-  try {
-    const [stats, namesAndIds] = await Promise.all([
-      ankiFetch<Record<string, DeckStats>>("getDeckStats", {
-        decks: deckNames,
-      }),
-      ankiFetch<Record<string, number>>("deckNamesAndIds"),
-    ]);
-
-    // getDeckStats keys by deck id and only gives the leaf name; invert
-    // deckNamesAndIds (fullName -> id) to recover each entry's full path.
-    const nameById = new Map<number, string>();
-    for (const [name, id] of Object.entries(namesAndIds)) {
-      nameById.set(id, name);
+  if (!deckNames.length) return {};
+  const [stats, namesAndIds] = await Promise.all([
+    ankiFetch<Record<string, DeckStats>>("getDeckStats", { decks: deckNames }),
+    ankiFetch<Record<string, number>>("deckNamesAndIds"),
+  ]);
+  // Every deck must be accounted for before a caller can claim nothing is due.
+  return Object.fromEntries(deckNames.map((name) => {
+    const id = namesAndIds[name];
+    const row = stats[id];
+    if (!Number.isSafeInteger(id) || id <= 0 || row?.deck_id !== id) {
+      throw new Error(`Missing deck stats for "${name}".`);
     }
-
-    for (const s of Object.values(stats)) {
-      const name = nameById.get(s.deck_id);
-      if (name && name in counts) {
-        counts[name] = {
-          new: s.new_count ?? 0,
-          learn: s.learn_count ?? 0,
-          review: s.review_count ?? 0,
-        };
-      }
-    }
-  } catch (err) {
-    // Let opt-in callers distinguish failure from a real all-zero result;
-    // otherwise keep the zero-initialised counts so a stats failure doesn't
-    // blank the page.
-    if (options?.throwOnError) throw err;
-  }
-
-  return counts;
+    return [name, readDueCounts(row)];
+  }));
 }

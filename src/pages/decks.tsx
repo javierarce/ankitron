@@ -10,6 +10,7 @@ export function DecksPage() {
   const [decks, setDecks] = useState<string[]>([]);
   const [noteCounts, setNoteCounts] = useState<Record<string, number>>({});
   const [dueCounts, setDueCounts] = useState<Record<string, DueCounts>>({});
+  const [countError, setCountError] = useState(false);
   const [hasError, setHasError] = useState(false);
   const [loading, setLoading] = useState(true);
   const { refreshedAt, registerPageLoad } = useSync();
@@ -36,30 +37,25 @@ export function DecksPage() {
         // main thread, so they can lag on a large collection. Show the list as
         // soon as the deck names land and fill counts in off the critical path;
         // rows show a placeholder until their count arrives.
-        if (deckNames.length === 0) {
-          setNoteCounts({});
-          setDueCounts({});
-        } else {
+        setNoteCounts({});
+        setDueCounts({});
+        setCountError(false);
+        if (deckNames.length) {
+          const unavailable = () => {
+            if (!signal.aborted) setCountError(true);
+          };
           fetchAllNoteCounts(deckNames, signal)
             .then((counts) => {
-              if (!signal.aborted) setNoteCounts(counts);
+              if (signal.aborted) return;
+              setNoteCounts(counts);
+              if (deckNames.some((name) => counts[name] === undefined)) unavailable();
             })
-            .catch(() => {
-              // Counts are non-critical — leave the placeholders in place.
-            });
-          // Due counts only gate the row menu's Study action, so fetch them off
-          // the critical path too; until they land, Study stays enabled. Opt
-          // into throwOnError so a stats failure leaves dueCounts empty (Study
-          // stays enabled) rather than all-zero (which would disable it on
-          // every row).
-          fetchAllDueCounts(deckNames, { throwOnError: true })
+            .catch(unavailable);
+          fetchAllDueCounts(deckNames)
             .then((counts) => {
               if (!signal.aborted) setDueCounts(counts);
             })
-            .catch(() => {
-              // Non-critical — leave Study enabled.
-              if (!signal.aborted) setDueCounts({});
-            });
+            .catch(unavailable);
         }
       } catch {
         if (!signal.aborted) setHasError(true);
@@ -87,11 +83,19 @@ export function DecksPage() {
   }
 
   return (
-    <AllDecksList
-      decks={decks}
-      noteCounts={noteCounts}
-      dueCounts={dueCounts}
-      onRefresh={reload}
-    />
+    <>
+      {countError && (
+        <p role="alert" className="mb-3 text-sm text-foreground/60">
+          Some deck counts are unavailable.{" "}
+          <button className="underline" onClick={reload}>Retry</button>
+        </p>
+      )}
+      <AllDecksList
+        decks={decks}
+        noteCounts={noteCounts}
+        dueCounts={dueCounts}
+        onRefresh={reload}
+      />
+    </>
   );
 }
