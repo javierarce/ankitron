@@ -13,7 +13,7 @@ import { Tooltip } from "@/components/tooltip";
 import { Spinner } from "@/components/spinner";
 import { fetchAllDueCounts } from "@/lib/anki-fetch";
 import { fetchDeckAccuracyHistory } from "@/lib/session-history";
-import { fetchCardState } from "@/lib/cards";
+import { cardState, fetchCardsInfo } from "@/lib/cards";
 import { extractSoundFilenames } from "@/lib/audio";
 import { fetchDeckNames, fetchDeckStats } from "@/lib/decks";
 import {
@@ -170,21 +170,14 @@ function StudyPage() {
   const applyResult = useCallback(async (result: NextCardResult) => {
     if (result.kind === "card") {
       const served = result.card;
-      // Read the flag and scheduling state before showing the card, so both
-      // are present on its first paint rather than popping in a beat later.
-      // guiCurrentCard carries neither, so these are separate reads; they run
-      // in parallel while the card is still hidden mid-transition, overlapping
-      // the fade. Each is independent (one failing doesn't drop the other), and
-      // the state writes below batch into one render (React 18), so the card,
-      // its bar, and its badge appear together.
-      const [servedFlag, servedIsNew] = await Promise.all([
-        fetchCardFlags([served.cardId])
-          .then((flags) => flags.get(served.cardId) ?? 0)
-          .catch(() => 0),
-        fetchCardState(served.cardId)
-          .then((state) => state === "new")
-          .catch(() => false),
-      ]);
+      // Both supported Anki versions include flags in cardsInfo. Keep the
+      // search fallback for older add-ons that omit this field.
+      const info = (await fetchCardsInfo([served.cardId]).catch(() => []))
+        .find((row) => row.cardId === served.cardId);
+      const servedFlag = info?.flags != null ? info.flags & 7
+        : await fetchCardFlags([served.cardId])
+            .then((flags) => flags.get(served.cardId) ?? 0).catch(() => 0);
+      const servedIsNew = !!info && cardState(info) === "new";
       setFlagFor({ id: served.cardId, flag: servedFlag });
       setIsNewFor({ id: served.cardId, isNew: servedIsNew });
       // A freshly served card starts untouched — its flag matches what the
@@ -508,9 +501,8 @@ function StudyPage() {
     setAnswering(true);
     // Fade the question out, swap in the answer while hidden, then fade in.
     setCardVisible(false);
-    await delay(FADE_MS);
     try {
-      await showAnswer(card);
+      await Promise.all([showAnswer(card), delay(FADE_MS)]);
       setIsRevealed(true);
     } catch {
       setError("Anki couldn’t reveal this card. Reload the queue to continue.");
@@ -616,7 +608,7 @@ function StudyPage() {
     setAnswering(true);
     // Fade the answered card out, load the next card while hidden, then fade in.
     setCardVisible(false);
-    await delay(FADE_MS);
+    const fade = delay(FADE_MS);
     try {
       undoRef.current = null;
       const receipt = await gradeCard(card, ease, answeredFlag);
@@ -633,6 +625,7 @@ function StudyPage() {
       } else if (next.kind === "card") {
         undoRef.current = receipt;
       }
+      await fade;
       await applyResult(next);
     } catch (err) {
       if (err instanceof UnconfirmedGradeError) setCanReload(false);

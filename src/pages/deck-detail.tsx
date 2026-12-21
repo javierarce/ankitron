@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { CardList } from "@/components/card-list";
 import { DeckHeaderMenu } from "@/components/deck-header-menu";
@@ -155,9 +155,19 @@ export function DeckDetailPage() {
   // breadcrumb click) before it resolves. Read in the rename handler to detect
   // that — refs can't be read during render, so the effect below keeps it fresh.
   const liveDeckName = useRef(deckName);
-  useEffect(() => {
+  const generation = useRef(0);
+  const dueRequest = useRef(0);
+  const invalidateReads = useCallback(() => {
+    generation.current++;
+    dueRequest.current++;
+  }, []);
+  useLayoutEffect(() => {
     liveDeckName.current = deckName;
-  }, [deckName]);
+    return () => {
+      liveDeckName.current = "";
+      invalidateReads();
+    };
+  }, [deckName, invalidateReads]);
   // The last rename's from→to mapping, handed to the card list so it can carry
   // a scoped subdeck selection over to the renamed name in place.
   const [scopeRenames, setScopeRenames] = useState<DeckRename[] | null>(null);
@@ -197,128 +207,95 @@ export function DeckDetailPage() {
     if (loading) return registerPageLoad();
   }, [loading, registerPageLoad]);
 
-  const dueRequest = useRef(0);
   const [countsUnavailable, setCountsUnavailable] = useState(false);
+  const [refreshFailed, setRefreshFailed] = useState(false);
   const refreshDue = useCallback(async (subdeckList: string[]) => {
+    if (liveDeckName.current !== deckName) return;
     const request = ++dueRequest.current;
-    try {
-      const counts = await fetchAllDueCounts([deckName, ...subdeckList]);
-      if (request !== dueRequest.current) return;
-      setDueByDeck(counts);
-      setCountsUnavailable(false);
-    } catch {
-      if (request !== dueRequest.current) return;
-      setDueByDeck({});
-      setCountsUnavailable(true);
-    }
+    const counts = await fetchAllDueCounts([deckName, ...subdeckList]).catch(() => null);
+    if (request !== dueRequest.current) return;
+    setDueByDeck(counts ?? {});
+    setCountsUnavailable(!counts);
   }, [deckName]);
 
-  // The view-scoped refresh used after in-place edits, over the subdecks
-  // already in state.
   const refreshDueForView = useCallback(
     () => refreshDue(subdecks),
     [refreshDue, subdecks],
   );
 
-  const applyData = useCallback(
-    (data: Awaited<ReturnType<typeof fetchDeckData>>) => {
+  // One generation for both mount and background loads. Publishing a local
+  // write also invalidates reads that began before the write finished.
+  const load = useCallback(async (initial: boolean) => {
+    if (liveDeckName.current !== deckName) return;
+    const request = ++generation.current;
+    dueRequest.current++;
+    try {
+      const data = await fetchDeckData(deckName);
+      if (request !== generation.current) return;
+      if (!data.exists) {
+        const renamedTo = resolveDeckRedirect(deckName);
+        navigate(renamedTo ? `/decks/${encodeURIComponent(renamedTo)}` : "/", { replace: true });
+        return;
+      }
       setSubdecks(data.subdecks);
       setNotes(data.notes);
       setSuspendedCardIds(data.suspendedCardIds);
       setNoteDecks(data.noteDecks);
       setNoteFlags(data.noteFlags);
-    },
-    [],
-  );
-
-  // Silent in-place refresh after a card is added, edited, or deleted — no
-  // blocking spinner and no full page reload, so the list just updates under
-  // the (now-closed) editor. A same-deck single-note edit hands us the updated
-  // note; patch it into state instead of refetching the whole deck (notesInfo
-  // + getDecks over every note, several round trips on a large deck).
-  const refresh = useCallback(async (updatedNote?: Note) => {
-    if (updatedNote && notes.some((n) => n.noteId === updatedNote.noteId)) {
-      setNotes((prev) =>
-        prev.map((n) => (n.noteId === updatedNote.noteId ? updatedNote : n)),
-      );
-      return;
-    }
-    try {
-      // Use the just-fetched subdeck list, not the subdecks still in state — a
-      // refresh can surface a brand-new subdeck (a move or add that created a
-      // deck), and refreshDueForView would miss its due counts until the next
-      // full load.
-      const data = await fetchDeckData(deckName);
-      applyData(data);
+      setError(null);
+      setRefreshFailed(false);
       await refreshDue(data.subdecks);
     } catch {
-      await refreshDueForView();
+      if (request !== generation.current) return;
+      if (initial) setError("Could not load notes. Make sure Anki is running.");
+      else setRefreshFailed(true);
+    } finally {
+      if (request === generation.current) setLoading(false);
     }
-  }, [deckName, notes, applyData, refreshDue, refreshDueForView]);
+  }, [deckName, navigate, refreshDue]);
 
-  // Pick up an app-wide refresh (SyncProvider's staleness policy, or the user's
-  // own Cmd+R). This page is the one most likely to be left open overnight, and
-  // without this it would keep showing yesterday's due counts after everything
-  // else had moved on. Reuses the silent in-place path above rather than the
-  // load effect below, so a background refresh never blanks the list behind a
-  // spinner.
-  const refreshRef = useRef(refresh);
-  useEffect(() => {
-    refreshRef.current = refresh;
-  }, [refresh]);
-  const refreshedAtSeen = useRef(refreshedAt);
-  useEffect(() => {
-    // Skip the value present at mount: the load effect below is already
-    // fetching this deck, and refetching on top of it would double the work.
-    if (refreshedAtSeen.current === refreshedAt) return;
-    refreshedAtSeen.current = refreshedAt;
-    refreshRef.current();
-    // `refresh` is read through a ref on purpose — it changes identity whenever
-    // `notes` does, so depending on it directly would refetch in a loop.
-  }, [refreshedAt]);
+  const refresh = useCallback(async (updatedNote?: Note) => {
+    if (liveDeckName.current !== deckName) return;
+    if (updatedNote && notes.some((n) => n.noteId === updatedNote.noteId)) {
+      generation.current++;
+      setNotes((prev) => prev.map((n) => n.noteId === updatedNote.noteId ? updatedNote : n));
+      await refreshDueForView();
+    } else {
+      await load(false);
+    }
+  }, [deckName, notes, refreshDueForView, load]);
+
+  const changedCards = useCallback((moved?: Note[], target?: string) => {
+    if (liveDeckName.current !== deckName) return;
+    generation.current++;
+    if (moved && target) {
+      setNoteDecks((prev) => {
+        const next = { ...prev };
+        for (const note of moved) next[note.noteId] = target;
+        return next;
+      });
+    }
+    void refreshDueForView();
+  }, [deckName, refreshDueForView]);
 
   useEffect(() => {
-    // We just renamed the opened deck and navigated to its new URL; our state is
-    // already the renamed deck's, so skip the refetch and its spinner.
     if (renamedSelfTo.current === deckName) {
       renamedSelfTo.current = null;
       setSelfRenameTo(null);
       return;
     }
+    setLoading(true);
+    setError(null);
+    setRefreshFailed(false);
+    void load(true);
+  }, [deckName, load]);
 
-    let cancelled = false;
-
-    async function load() {
-      setLoading(true);
-      setError(null);
-      try {
-        const data = await fetchDeckData(deckName);
-        if (cancelled) return;
-        // If the deck no longer exists (landed here via a stale history entry
-        // after a rename or delete), forward to its new name when known,
-        // otherwise fall back to the deck list. Replace the entry either way so
-        // back doesn't return here.
-        if (!data.exists) {
-          const renamedTo = resolveDeckRedirect(deckName);
-          navigate(
-            renamedTo ? `/decks/${encodeURIComponent(renamedTo)}` : "/",
-            { replace: true },
-          );
-          return;
-        }
-        applyData(data);
-        if (cancelled) return;
-        await refreshDue(data.subdecks);
-      } catch {
-        if (!cancelled) setError("Could not load notes. Make sure Anki is running.");
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-
-    load();
-    return () => { cancelled = true; };
-  }, [deckName, applyData, refreshDue, navigate]);
+  const refreshedAtSeen = useRef(refreshedAt);
+  useEffect(() => {
+    if (refreshedAtSeen.current === refreshedAt) return;
+    refreshedAtSeen.current = refreshedAt;
+    void load(loading);
+  }, [refreshedAt, loading, load]);
 
   // Rename follows the scoped subdeck the way the header's other actions do: a
   // selected subdeck is what you rename, not the deck the page opened on.
@@ -369,6 +346,7 @@ export function DeckDetailPage() {
       // forward any stale history to the new name.
       if (liveDeckName.current !== deckName) return;
 
+      invalidateReads();
       // Rename the deck (and its subdecks) in place so the list, subdeck chips,
       // and due counts follow the new name without a reload. The plan maps every
       // affected deck exactly, so a plain lookup rewrites each stored name.
@@ -527,6 +505,12 @@ export function DeckDetailPage() {
             <button className="underline" onClick={refreshDueForView}>Retry</button>
           </p>
         )}
+        {refreshFailed && (
+          <p role="alert" className="mt-2 text-sm text-red-500">
+            Couldn’t refresh this deck.{" "}
+            <button className="underline" onClick={() => void load(false)}>Retry</button>
+          </p>
+        )}
         {renameError && (
           <p className="mt-2 text-sm text-red-500">{renameError}</p>
         )}
@@ -543,8 +527,8 @@ export function DeckDetailPage() {
           noteDecks={noteDecks}
           subdecks={subdecks}
           scopeRenames={scopeRenames}
-          onSuspendChange={refreshDueForView}
-          onCardsMoved={refreshDueForView}
+          onSuspendChange={changedCards}
+          onCardsMoved={changedCards}
           onChanged={refresh}
           showAddForm={showAddForm}
           onShowAddForm={setShowAddForm}

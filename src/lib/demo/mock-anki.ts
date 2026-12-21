@@ -57,7 +57,10 @@ const questionHtml = (n: DemoNote) => `<div class="card">${n.front}</div>`;
 const answerHtml = (n: DemoNote) =>
   `${questionHtml(n)}<hr id="answer"><div class="card">${n.back}</div>`;
 
-const fieldsOf = (n: DemoNote) => ({
+const fieldsOf = (n: DemoNote) => n.modelName.startsWith("Cloze") ? ({
+  Text: { value: n.front, order: 0 },
+  "Back Extra": { value: n.back, order: 1 },
+}) : ({
   Front: { value: n.front, order: 0 },
   Back: { value: n.back, order: 1 },
 });
@@ -775,10 +778,11 @@ async function handleAction(
       const n = addDemoNote(
         (p.deckName as string) || "Spanish::Vocabulary",
         fields.Front ?? fields.Text ?? "New card",
-        fields.Back ?? "",
+        fields.Back ?? fields["Back Extra"] ?? "",
         "new",
         (p.tags as string[]) ?? [],
       );
+      if (typeof p.modelName === "string") n.modelName = p.modelName;
       // If a session is open on a deck that contains the new card, let it join
       // the queue so "Add note" mid-study behaves like the real app.
       if (review.deck && isCardInDeck(n.deckName, review.deck)) {
@@ -794,6 +798,8 @@ async function handleAction(
         const fields = (p.fields as Record<string, string>) ?? {};
         if (fields.Front != null) n.front = fields.Front;
         if (fields.Back != null) n.back = fields.Back;
+        if (fields.Text != null) n.front = fields.Text;
+        if (fields["Back Extra"] != null) n.back = fields["Back Extra"];
       }
       return null;
     }
@@ -807,6 +813,8 @@ async function handleAction(
         const fields = (p.fields as Record<string, string>) ?? {};
         if (fields.Front != null) n.front = fields.Front;
         if (fields.Back != null) n.back = fields.Back;
+        if (fields.Text != null) n.front = fields.Text;
+        if (fields["Back Extra"] != null) n.back = fields["Back Extra"];
         if (Array.isArray(p.tags)) n.tags = [...new Set(p.tags as string[])];
       }
       return null;

@@ -210,9 +210,15 @@ function Landed({ name }: { name: string }) {
   return <div data-testid={name}>{pathname + search}</div>;
 }
 
+function GoToOther() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate("/decks/Other")}>switch deck</button>;
+}
+
 function pageTree(entry: string) {
   return (
     <MemoryRouter initialEntries={[entry]}>
+      <GoToOther />
       {/* Always-mounted probe, so a test can read the URL even when the
           destination is the deck page itself (a move lands on one). */}
       <Landed name="location" />
@@ -604,4 +610,18 @@ describe("DeckDetailPage background refresh", () => {
       ).length;
     expect(deckLoads).toBe(1);
   });
+});
+
+it("discards a late background refresh from a different deck", async () => {
+  const { applySync } = renderPage();
+  await screen.findByText("Front 1");
+  const old = Promise.withResolvers<number[]>();
+  vi.mocked(ankiFetch).mockReturnValueOnce(old.promise);
+  syncMock.value = { ...syncMock.value, refreshedAt: 123 };
+  applySync();
+  await userEvent.click(screen.getByText("switch deck"));
+  await screen.findByText("Front 3");
+  await act(async () => old.resolve([1, 2]));
+  expect(screen.queryByText("Front 1")).toBeNull();
+  expect(screen.getByText("Front 3")).toBeTruthy();
 });

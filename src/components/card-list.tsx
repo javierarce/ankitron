@@ -26,7 +26,7 @@ import {
 import { stripCloze } from "@/lib/cloze";
 import { stripHtml, truncate } from "@/lib/html-text";
 import { noteDisplayFields } from "@/lib/note-fields";
-import { deckLeaf, isCardInDeck, type DeckRename } from "@/lib/deck";
+import { deckLeaf, deckParent, isCardInDeck, type DeckRename } from "@/lib/deck";
 import { createDeck } from "@/lib/decks";
 import { searchTerms } from "@/lib/search-query";
 import {
@@ -81,7 +81,7 @@ interface CardListProps {
   /** Called after cards are suspended or unsuspended, so the parent can refresh due counts. */
   onSuspendChange?: () => void;
   /** Called after cards are moved between (sub)decks, so the parent can refresh due counts. */
-  onCardsMoved?: () => void;
+  onCardsMoved?: (notes: Note[], target: string) => void;
   /**
    * Called after a card is added, edited, or deleted so the parent can refetch
    * the list in place. Without it these actions fall back to a full page
@@ -263,7 +263,7 @@ export function CardList({
         return next;
       });
       removeFromSelection(moved.map((n) => n.noteId));
-      onCardsMoved?.();
+      onCardsMoved?.(moved, target);
     },
     [removeFromSelection, onCardsMoved],
   );
@@ -473,15 +473,24 @@ export function CardList({
   // parent deck counts every note beneath it, so the badge matches what
   // selecting the chip scopes the list to (and what studying it would review)
   // rather than only the notes filed directly in that deck.
-  const countByDeck = new Map<string, number>();
-  for (const note of notes) {
-    const home = decks[note.noteId] ?? deckName;
-    for (const seg of segmentDecks) {
-      if (isCardInDeck(home, seg)) {
-        countByDeck.set(seg, (countByDeck.get(seg) ?? 0) + 1);
+  const countByDeck = useMemo(() => {
+    const counts = new Map<string, number>();
+    if (!subdecks?.length) return counts;
+    for (const note of notes) {
+      let home = decks[note.noteId];
+      while (home && home !== deckName) {
+        counts.set(home, (counts.get(home) ?? 0) + 1);
+        home = deckParent(home);
       }
     }
-  }
+    return counts;
+  }, [subdecks, notes, decks, deckName]);
+
+  const statsNotes = useMemo(() => {
+    if (!statsIds) return [];
+    const byId = new Map(notes.map((note) => [note.noteId, note]));
+    return statsIds.map((id) => byId.get(id)).filter((n): n is Note => !!n);
+  }, [notes, statsIds]);
 
   // When the selected segment(s) hold no notes, hide the search field, count,
   // and "no match" message and show a dedicated empty state instead.
@@ -692,9 +701,6 @@ export function CardList({
           // The notes to page through: a single note when opened from a row,
           // the whole selection when opened with `i`. Drop any that vanished
           // (edited away) and clamp the page so it stays in range.
-          const statsNotes = statsIds
-            .map((id) => notes.find((n) => n.noteId === id))
-            .filter((n): n is Note => !!n);
           if (statsNotes.length === 0) return null;
           const index = Math.min(statsIndex, statsNotes.length - 1);
           return (
