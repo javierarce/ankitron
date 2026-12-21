@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useReducer, useState } from "react";
 import { AllDecksList } from "@/components/all-decks-list";
 import { CenteredSpinner } from "@/components/spinner";
 import { useSync } from "@/lib/sync-context";
@@ -20,38 +20,15 @@ export function DecksPage() {
     if (loading) return registerPageLoad();
   }, [loading, registerPageLoad]);
 
-  // Used by the list to refresh after a change (e.g. a card added via the menu).
-  // No spinner here (loading is already false), so it's fine to await counts.
-  const reload = useCallback(async () => {
-    try {
-      const deckNames = await fetchDeckNames();
-      setDecks(deckNames);
-      setHasError(false);
-      setNoteCounts(deckNames.length ? await fetchAllNoteCounts(deckNames) : {});
-      // Due counts only gate the Study action; a failure here shouldn't blank
-      // the decks list, and we must not leave every row showing all-zero (which
-      // would wrongly disable Study everywhere) — clear them so Study stays
-      // enabled until a later refresh succeeds.
-      try {
-        setDueCounts(
-          deckNames.length
-            ? await fetchAllDueCounts(deckNames, { throwOnError: true })
-            : {},
-        );
-      } catch {
-        setDueCounts({});
-      }
-    } catch {
-      setHasError(true);
-    }
-  }, []);
-
+  // List edits and sync refreshes restart the same load, cancelling stale counts.
+  const [revision, reload] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
-    let cancelled = false;
+    const controller = new AbortController();
+    const { signal } = controller;
     async function load() {
       try {
         const deckNames = await fetchDeckNames();
-        if (cancelled) return;
+        if (signal.aborted) return;
         setDecks(deckNames);
         setHasError(false);
 
@@ -59,10 +36,13 @@ export function DecksPage() {
         // main thread, so they can lag on a large collection. Show the list as
         // soon as the deck names land and fill counts in off the critical path;
         // rows show a placeholder until their count arrives.
-        if (deckNames.length > 0) {
-          fetchAllNoteCounts(deckNames)
+        if (deckNames.length === 0) {
+          setNoteCounts({});
+          setDueCounts({});
+        } else {
+          fetchAllNoteCounts(deckNames, signal)
             .then((counts) => {
-              if (!cancelled) setNoteCounts(counts);
+              if (!signal.aborted) setNoteCounts(counts);
             })
             .catch(() => {
               // Counts are non-critical — leave the placeholders in place.
@@ -74,27 +54,25 @@ export function DecksPage() {
           // every row).
           fetchAllDueCounts(deckNames, { throwOnError: true })
             .then((counts) => {
-              if (!cancelled) setDueCounts(counts);
+              if (!signal.aborted) setDueCounts(counts);
             })
             .catch(() => {
               // Non-critical — leave Study enabled.
-              if (!cancelled) setDueCounts({});
+              if (!signal.aborted) setDueCounts({});
             });
         }
       } catch {
-        if (!cancelled) setHasError(true);
+        if (!signal.aborted) setHasError(true);
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!signal.aborted) setLoading(false);
       }
     }
     load();
-    return () => {
-      cancelled = true;
-    };
+    return () => controller.abort();
     // Re-run silently on any refresh (`loading` is already false by then, so no
     // spinner) to pick up changes pulled from AnkiWeb and a day that has rolled
     // over since.
-  }, [refreshedAt]);
+  }, [refreshedAt, revision]);
 
   if (loading) {
     return <CenteredSpinner />;

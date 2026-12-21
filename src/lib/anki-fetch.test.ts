@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { fetchCardFlags } from "./flags";
 import {
   ankiFetch,
   ankiMulti,
@@ -52,6 +53,48 @@ describe("ankiFetch", () => {
       version: 6,
       params: { deck: "Test" },
     });
+  });
+
+  it("keeps a burst of media requests below AnkiConnect’s backlog even after errors", async () => {
+    let active = 0;
+    let peak = 0;
+    const mockFetch = vi.mocked(globalThis.fetch);
+    mockFetch.mockImplementation(async (_, opts) => {
+      const { filename } = JSON.parse(opts?.body as string).params;
+      peak = Math.max(peak, ++active);
+      await Promise.resolve();
+      active--;
+      if (filename === "0.svg") throw new Error("connection reset");
+      return Response.json({ result: filename, error: null });
+    });
+
+    const files = Array.from({ length: 10 }, (_, i) => `${i}.svg`);
+    const results = await Promise.all(
+      files.map((filename) =>
+        ankiFetch("retrieveMediaFile", { filename }).catch(() => null),
+      ),
+    );
+
+    expect(peak).toBeLessThan(5);
+    expect(mockFetch).toHaveBeenCalledTimes(files.length);
+    expect(results).toEqual([null, ...files.slice(1)]);
+  });
+
+  it("uses one connection for all seven flag searches before loading review media", async () => {
+    const mockFetch = vi.mocked(globalThis.fetch);
+    mockFetch.mockResolvedValueOnce(Response.json({
+      result: Array.from({ length: 7 }, (_, i) => ({
+        result: i === 2 ? [42, 99] : [],
+        error: null,
+      })),
+      error: null,
+    }));
+
+    expect(await fetchCardFlags([42])).toEqual(new Map([[42, 3]]));
+    expect(mockFetch).toHaveBeenCalledOnce();
+    const body = JSON.parse(mockFetch.mock.calls[0][1]?.body as string);
+    expect(body.action).toBe("multi");
+    expect(body.params.actions).toHaveLength(7);
   });
 
   it("throws when AnkiConnect returns an error", async () => {
@@ -319,6 +362,34 @@ describe("fetchAllNoteCounts", () => {
 
   afterEach(() => {
     globalThis.fetch = originalFetch;
+  });
+
+  it("dispatches an interactive request while background counts are still pending", async () => {
+    const mockFetch = vi.mocked(globalThis.fetch);
+    mockFetch.mockImplementation(async () => Response.json({ result: [1], error: null }));
+
+    const decks = Array.from({ length: 300 }, (_, i) => `Deck ${i}`);
+    const counts = fetchAllNoteCounts(decks);
+    const interactive = ankiFetch("deckNames");
+    // Inspect dispatch synchronously, before any count can resolve.
+    const actions = mockFetch.mock.calls.map(
+      ([, opts]) => JSON.parse(opts?.body as string).action,
+    );
+    await interactive;
+    expect(Object.keys(await counts)).toHaveLength(decks.length);
+    expect(actions).toEqual(["findNotes", "findNotes", "deckNames"]);
+  });
+
+  it("stops scheduling counts when the deck list is left or refreshed", async () => {
+    const controller = new AbortController();
+    const mockFetch = vi.mocked(globalThis.fetch);
+    mockFetch.mockImplementation(async () => Response.json({ result: [], error: null }));
+
+    const counts = fetchAllNoteCounts(["A", "B", "C", "D"], controller.signal);
+    controller.abort();
+
+    await expect(counts).rejects.toMatchObject({ name: "AbortError" });
+    expect(mockFetch).toHaveBeenCalledTimes(2);
   });
 
   it("counts notes per deck, keyed by full deck name", async () => {

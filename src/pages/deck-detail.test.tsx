@@ -92,6 +92,8 @@ const syncMock = vi.hoisted(() => ({
 vi.mock("@/lib/sync-context", () => ({ useSync: () => syncMock.value }));
 
 vi.mock("@/lib/anki-fetch", () => ({
+  ankiMulti: async (actions: { params: { query: string } }[]) =>
+    actions.map(({ params }) => ({ ok: true, value: matchDeckQuery(params.query) })),
   ankiFetch: vi.fn(async (action: string, params: FetchParams = {}) => {
     switch (action) {
       case "findNotes": {

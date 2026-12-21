@@ -145,21 +145,29 @@ pub async fn is_ankiconnect_up() -> bool {
     }
 }
 
-/// Locate the Anki executable on disk. Anki 25.09+ uses a uv-based layout
-/// with the binary in a managed venv; older versions ship it in the .app bundle.
+// Anki 26.11 bundles its Python packages again. The 25.09 launcher can
+// leave a working but stale venv behind when the .app is replaced. Prefer
+// the self-contained app, but keep using the venv for launcher installs.
+#[cfg(target_os = "macos")]
+fn mac_anki_executable(contents: &std::path::Path, venv: PathBuf) -> Option<PathBuf> {
+    let bundled = contents.join("MacOS/Anki");
+    let legacy = contents.join("MacOS/anki");
+    if bundled.is_file() && contents.join("Resources/app_packages/aqt").is_dir() {
+        return Some(bundled);
+    }
+    [venv, bundled, legacy].into_iter().find(|p| p.is_file())
+}
+
 fn find_anki_executable() -> Option<String> {
     let home = dirs::home_dir()?;
 
     #[cfg(target_os = "macos")]
     {
-        let candidates = [
+        if let Some(path) = mac_anki_executable(
+            std::path::Path::new("/Applications/Anki.app/Contents"),
             home.join("Library/Application Support/AnkiProgramFiles/.venv/bin/anki"),
-            std::path::PathBuf::from("/Applications/Anki.app/Contents/MacOS/anki"),
-        ];
-        for p in &candidates {
-            if p.exists() {
-                return Some(p.to_string_lossy().into_owned());
-            }
+        ) {
+            return Some(path.to_string_lossy().into_owned());
         }
     }
 
@@ -353,6 +361,22 @@ pub async fn ensure_anki_running(state: &AnkiState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn mac_prefers_self_contained_anki_but_skips_the_launcher() {
+        let root = std::env::temp_dir().join(format!("ankitron-test-{}", std::process::id()));
+        let bundled = root.join("MacOS/Anki");
+        let venv = root.join("venv");
+        std::fs::create_dir_all(root.join("MacOS")).unwrap();
+        std::fs::write(&bundled, "").unwrap();
+        std::fs::write(&venv, "").unwrap();
+        assert_eq!(mac_anki_executable(&root, venv.clone()), Some(venv.clone()));
+
+        std::fs::create_dir_all(root.join("Resources/app_packages/aqt")).unwrap();
+        assert_eq!(mac_anki_executable(&root, venv), Some(bundled));
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn pidfile_round_trips() {
