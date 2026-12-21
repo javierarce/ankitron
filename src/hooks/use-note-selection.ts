@@ -15,9 +15,8 @@ import {
 import type { Note } from "@/lib/types";
 
 /**
- * Every rendered note row, in display order. Selection ranges and the keyboard
- * dispatcher read the DOM (via the rows' data-note-id) so order and membership
- * stay current without depending on the notes themselves.
+ * Mounted keyboard targets in display order. Range and bulk operations use
+ * filteredNotes so that they also include offscreen rows.
  */
 export function visibleNoteRows(): HTMLElement[] {
   return Array.from(document.querySelectorAll<HTMLElement>("[data-note-id]"));

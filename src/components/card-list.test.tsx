@@ -989,3 +989,33 @@ describe("CardList move from the editor", () => {
     expect(onChanged).not.toHaveBeenCalled();
   });
 });
+
+it("selects every filtered note and crosses unmounted blocks with the keyboard", () => {
+  class Observer {
+    observe() {}
+    disconnect() {}
+  }
+  vi.stubGlobal("IntersectionObserver", Observer);
+  vi.stubGlobal("ResizeObserver", Observer);
+  const oldScroll = HTMLElement.prototype.scrollIntoView;
+  HTMLElement.prototype.scrollIntoView = vi.fn();
+  try {
+    const notes = Array.from({ length: 321 }, (_, i) => ({
+      noteId: i + 1, cards: [i + 1], modelName: "Basic", tags: [],
+      fields: { Front: { value: "Note " + i, order: 0 }, Back: { value: "Back", order: 1 } },
+    }));
+    renderInRouter(<CardList deckName="Spanish" notes={notes} showAddForm={false} onShowAddForm={vi.fn()} />);
+    const rows = () => document.querySelectorAll<HTMLElement>("[data-note-id]");
+    expect(rows().length).toBeLessThan(100);
+    fireEvent.keyDown(document.body, { key: "a", metaKey: true });
+    expect(screen.getByText("321 notes selected")).toBeTruthy();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    act(() => rows()[31].focus());
+    fireEvent.keyDown(document.activeElement!, { key: "J", shiftKey: true });
+    expect(document.activeElement?.getAttribute("data-note-id")).toBe("289");
+    expect(screen.getByText("2 notes selected")).toBeTruthy();
+  } finally {
+    HTMLElement.prototype.scrollIntoView = oldScroll;
+    vi.unstubAllGlobals();
+  }
+});

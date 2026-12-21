@@ -2,11 +2,13 @@
 // an argument — selection commands, action callbacks, the search ref — so the
 // effect's dependencies are exactly what the handler reads.
 
+import type { Note } from "@/lib/types";
 import { useEffect, type RefObject } from "react";
 import { isScrollLocked } from "@/hooks/use-scroll-lock";
 import { visibleNoteRows, focusedNoteRow } from "@/hooks/use-note-selection";
 
 interface CardListShortcutsOptions {
+  filteredNotes: Note[];
   /** Disabled while any dialog is open — the dialogs own the keyboard then. */
   enabled: boolean;
   searchRef: RefObject<HTMLInputElement | null>;
@@ -39,6 +41,7 @@ interface CardListShortcutsOptions {
 }
 
 export function useCardListShortcuts({
+  filteredNotes,
   enabled,
   searchRef,
   canUndoTags,
@@ -92,10 +95,9 @@ export function useCardListShortcuts({
         return;
       }
       if ((e.metaKey || e.ctrlKey) && (e.key === "a" || e.key === "A")) {
-        const rows = visibleNoteRows();
-        if (rows.length > 0) {
+        if (filteredNotes.length > 0) {
           e.preventDefault();
-          replaceSelection(rows.map((el) => Number(el.dataset.noteId)));
+          replaceSelection(filteredNotes.map((note) => note.noteId));
         }
         return;
       }
@@ -213,6 +215,7 @@ export function useCardListShortcuts({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [
+    filteredNotes,
     enabled,
     searchRef,
     canUndoTags,

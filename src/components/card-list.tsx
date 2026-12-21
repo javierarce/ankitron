@@ -43,6 +43,7 @@ import { useBulkActions } from "@/hooks/use-bulk-actions";
 import { useTagUndo } from "@/hooks/use-tag-undo";
 import { useEditSequenceRun } from "@/hooks/use-edit-sequence-run";
 import { useCardListShortcuts } from "@/hooks/use-card-list-shortcuts";
+import { NoteRows } from "./note-rows";
 import { NoteRow } from "./card-list-note-row";
 import { SubdeckTree } from "./subdeck-tree";
 import { CardListToolbar } from "./card-list-toolbar";
@@ -445,6 +446,7 @@ export function CardList({
   );
 
   useCardListShortcuts({
+    filteredNotes,
     enabled: !hasDialog,
     searchRef,
     canUndoTags: !!tagUndo,
@@ -586,8 +588,8 @@ export function CardList({
               No notes match &ldquo;{query}&rdquo;.
             </p>
           ) : (
-            <div className="space-y-2">
-              {filteredNotes.map((note) => (
+            <NoteRows notes={filteredNotes}>
+              {(note) => (
                 <NoteRow
                   key={note.noteId}
                   note={note}
@@ -607,8 +609,8 @@ export function CardList({
                   onDragStart={handleRowDragStart}
                   onDragEnd={handleRowDragEnd}
                 />
-              ))}
-            </div>
+              )}
+            </NoteRows>
           )}
         </div>
       </div>

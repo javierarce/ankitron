@@ -92,7 +92,7 @@ export function UpdatePrompt() {
       } catch (error) {
         const ready = await invoke<boolean>("resume_anki_after_update").catch(() => false);
         if (!ready) {
-          throw new Error("The update was installed. Quit and reopen Ankitron to reconnect to Anki.");
+          throw new Error("The update was installed. Quit and reopen Ankitron to reconnect to Anki.", { cause: error });
         }
         throw error;
       }
