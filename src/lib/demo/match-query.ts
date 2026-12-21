@@ -18,7 +18,7 @@
 
 import { foldText } from "../fold-text";
 import { isCardInDeck } from "../deck";
-import type { DemoNote } from "./fixtures";
+import { DECKS, type DemoNote } from "./fixtures";
 
 // --- Lexer -----------------------------------------------------------------
 
@@ -219,6 +219,8 @@ function leafMatches(note: DemoNote, term: string): boolean {
     const name = term.slice(0, colon).toLowerCase();
     const value = unquote(term.slice(colon + 1));
     switch (name) {
+      case "did":
+        return DECKS.some((deck) => deck.id === Number(value) && deck.name === note.deckName);
       case "deck":
         return deckMatches(note, value);
       case "tag":

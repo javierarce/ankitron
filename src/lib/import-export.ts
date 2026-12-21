@@ -1,4 +1,5 @@
-import { deckQuery, isCardInDeck } from "./deck";
+import { isCardInDeck } from "./deck";
+import { findDeckNoteIds, fetchNotes } from "./notes";
 import { Note } from "./types";
 import { ankiFetch } from "./anki-fetch";
 import { CLOZE_TYPED_MODEL } from "./cloze-typed-model";
@@ -523,13 +524,11 @@ export async function exportDeckToJson(
 ): Promise<void> {
   let deckNotes = notes;
   if (!deckNotes) {
-    const noteIds = await ankiFetch<number[]>("findNotes", {
-      query: deckQuery(deckName),
-    });
-    deckNotes =
-      noteIds.length === 0
-        ? []
-        : await ankiFetch<Note[]>("notesInfo", { notes: noteIds });
+    const noteIds = await findDeckNoteIds(deckName);
+    deckNotes = await fetchNotes(noteIds);
+    if (deckNotes.length !== noteIds.length) {
+      throw new Error("This deck changed during export. Refresh and export it again.");
+    }
   }
   const cardDecksByNoteId = await fetchCardDecksByNoteId(deckNotes, ankiFetch);
   const payload = buildExport(deckName, deckNotes, undefined, cardDecksByNoteId);

@@ -6,15 +6,16 @@ import { SyncProvider } from "@/components/sync-provider";
 import { useSync } from "@/lib/sync-context";
 import { StudyRoute } from "./study";
 
-const { ankiFetch, syncCollection, collectionRevision } = vi.hoisted(() => ({
+const { ankiFetch, ankiMulti, syncCollection, collectionRevision } = vi.hoisted(() => ({
   collectionRevision: vi.fn(),
+  ankiMulti: vi.fn(async () => [] as unknown[]),
   ankiFetch: vi.fn(),
   syncCollection: vi.fn(),
 }));
 vi.mock("@/lib/anki-fetch", () => ({
   ankiFetch, syncCollection,
   collectionRevision,
-  ankiMulti: async () => [],
+  ankiMulti,
   fetchAllDueCounts: async () => ({}),
 }));
 
@@ -47,7 +48,7 @@ function openSession(failure?: string) {
       case "cardsInfo":
         return editing ? [] : [first, second];
       case "notesInfo":
-        editing = true;
+        editing = failure !== "second-flag";
         return [{ noteId: 1, cards: [7] }];
       case "guiUndo":
         undone = true;
@@ -169,4 +170,23 @@ it("keeps the replacement card face down after editing a revealed note", async (
   await screen.findByText("Next card");
   expect(screen.queryByText("Pass")).toBeNull();
   expect(ankiFetch.mock.calls.filter(([action]) => action === "guiShowAnswer")).toHaveLength(1);
+});
+
+it("reasserts the first successful flag when a later flag write fails", async () => {
+  openSession("second-flag");
+  await screen.findByText("Capital?");
+  ankiMulti.mockResolvedValueOnce([{ ok: true, value: [true] }])
+    .mockResolvedValueOnce([{ ok: true, value: [[false, "failed"]] }])
+    .mockResolvedValueOnce([{ ok: true, value: [7] }])
+    .mockResolvedValueOnce([{ ok: true, value: [true] }]);
+  for (const key of ["1", "2"]) {
+    await act(async () => { fireEvent.keyDown(document.body, { key, metaKey: true }); });
+  }
+  fireEvent.keyDown(document.body, { key: " " });
+  await screen.findByText("Pass");
+  fireEvent.keyDown(document.body, { key: "1" });
+  await waitFor(() => expect(ankiMulti).toHaveBeenCalledTimes(4));
+  expect(ankiMulti).toHaveBeenLastCalledWith([{
+    action: "setSpecificValueOfCard", params: { card: 7, keys: ["flags"], newValues: [1] },
+  }]);
 });

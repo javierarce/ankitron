@@ -135,9 +135,8 @@ function AudioChip({ audio }: { audio: string[] }) {
   // Flag the chip as broken only when every referenced clip is confirmed
   // missing — a note with even one playable clip still plays, and an
   // undetermined result (null) never trips the broken state. Deferred until the
-  // user reaches for the clip (hover/focus/click): the note list isn't
-  // virtualized, so probing on mount would fire one getMediaFilesNames request
-  // per clip across every row at once just to detect an uncommon state.
+  // user reaches for the clip (hover/focus/click) to avoid a new burst of
+  // requests with each block of rows mounted during scrolling.
   useEffect(() => {
     if (!probe) return;
     let cancelled = false;

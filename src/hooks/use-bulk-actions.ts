@@ -25,6 +25,7 @@ interface UseBulkActionsOptions {
   homeDeck: (note: Note) => string;
   /** Called after cards are suspended or unsuspended, so the parent can refresh due counts. */
   onSuspendChange?: () => void;
+  onFlagsChanged?: () => void;
   /** After a successful move: patch the moved notes' home decks and selection. */
   onMoved: (moved: Note[], target: string) => void;
   refreshAfterChange: (updatedNote?: Note) => void;
@@ -40,6 +41,7 @@ export function useBulkActions({
   noteFlags,
   homeDeck,
   onSuspendChange,
+  onFlagsChanged,
   onMoved,
   refreshAfterChange,
   clearSelection,
@@ -109,8 +111,9 @@ export function useBulkActions({
       }
     } finally {
       flagging.current = false;
+      onFlagsChanged?.();
     }
-  }, [flags, toast]);
+  }, [flags, toast, onFlagsChanged]);
 
   const handleSetFlag = useCallback(
     (note: Note, flag: number) => writeFlags([note], flag),

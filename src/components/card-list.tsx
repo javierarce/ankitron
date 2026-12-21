@@ -81,6 +81,7 @@ interface CardListProps {
   scopeRenames?: DeckRename[] | null;
   /** Called after cards are suspended or unsuspended, so the parent can refresh due counts. */
   onSuspendChange?: () => void;
+  onFlagsChanged?: () => void;
   /** Called after cards are moved between (sub)decks, so the parent can refresh due counts. */
   onCardsMoved?: (notes: Note[], target: string) => void;
   /**
@@ -118,6 +119,7 @@ export function CardList({
   subdecks,
   scopeRenames,
   onSuspendChange,
+  onFlagsChanged,
   onCardsMoved,
   onChanged,
   showAddForm,
@@ -302,6 +304,7 @@ export function CardList({
     noteFlags,
     homeDeck,
     onSuspendChange,
+    onFlagsChanged,
     onMoved: handleNotesMoved,
     refreshAfterChange,
     clearSelection,

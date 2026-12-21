@@ -269,7 +269,7 @@ export function planDeckRename(
     .map((d) => ({ from: d, to: newName + d.slice(oldName.length) }));
 }
 
-/** A literal deck path in an Anki search, including its descendants. */
+/** Quote a deck path for Anki search. Use deckScope for user-selected decks. */
 export function deckQuery(name: string): string {
   return `deck:"${name.replace(/[\\"*_]/g, "\\$&")}"`;
 }
@@ -278,6 +278,21 @@ type AnkiFetch = <T = unknown>(
   action: string,
   params?: Record<string, unknown>,
 ) => Promise<T>;
+
+/** Quoting cannot turn Anki's special deck operators into literal paths.
+ * Resolve only those two names via IDs, keeping ordinary searches local. */
+export function deckScope(name: string, fetch: AnkiFetch): string | Promise<string> {
+  if (!/^(current|filtered)$/i.test(name)) return deckQuery(name);
+  return fetch<Record<string, number>>("deckNamesAndIds").then((names) => {
+    const ids = Object.entries(names)
+      .filter(([path]) => isCardInDeck(path, name))
+      .map(([, id]) => id);
+    if (!Object.hasOwn(names, name) || ids.some((id) => !Number.isSafeInteger(id) || id <= 0)) {
+      throw new Error("Couldn’t verify this deck.");
+    }
+    return "(" + ids.map((id) => `did:${id}`).join(" OR ") + ")";
+  });
+}
 
 /**
  * Rename a deck (and its subdecks). AnkiConnect has no renameDeck action and a

@@ -1,4 +1,4 @@
-import { deckQuery } from "./deck";
+import { deckScope } from "./deck";
 import { clearStatsCache } from "./stats/cache";
 import { FULL_SYNC_MESSAGE } from "./sync-error";
 import { AnkiResponse, DeckStats, DueCounts } from "./types";
@@ -305,7 +305,9 @@ export async function fetchAllNoteCounts(
 
 /** Reject unavailable counts so callers can distinguish an empty deck. */
 export async function fetchNoteCount(deckName: string, options?: { background: boolean; signal?: AbortSignal }): Promise<number> {
-  const ids = await ankiFetch<number[]>("findNotes", { query: deckQuery(deckName) }, options);
+  const scope = deckScope(deckName, ankiFetch);
+  const query = typeof scope === "string" ? scope : await scope;
+  const ids = await ankiFetch<number[]>("findNotes", { query }, options);
   if (!Array.isArray(ids)) throw new Error("Could not count notes.");
   return ids.length;
 }
@@ -328,8 +330,8 @@ export async function fetchAllDueCounts(
     ankiFetch<Record<string, DeckStats>>("getDeckStats", { decks: deckNames }),
     ankiFetch<Record<string, number>>("deckNamesAndIds"),
   ]);
-  // Anki hides its empty built-in deck (ID 1, possibly renamed) from
-  // the scheduler tree. Verify the whole subtree before inferring zero.
+  // The scheduler hides empty Default. Cards temporarily in a filtered
+  // deck may still match their original deck, so exclude them explicitly.
   const counts: Record<string, DueCounts> = Object.create(null);
   for (const name of deckNames) {
     const id = namesAndIds[name];

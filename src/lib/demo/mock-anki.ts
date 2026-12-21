@@ -402,9 +402,10 @@ function demoForecastIds(query: string): number[] | null {
       : 7 + ((dayOffset * 11) % 16);
   // Scale a deck-scoped query by that deck's share, so per-deck forecasts add
   // up to roughly the collection's.
-  const share = deck
-    ? notesInSubtree(deck).length / Math.max(1, NOTES.length)
-    : 1;
+  const ids = new Set(Array.from(query.matchAll(/did:(\d+)/g), (match) => Number(match[1])));
+  const selected = deck ? notesInSubtree(deck) : ids.size
+    ? NOTES.filter((note) => ids.has(deckId(note.deckName))) : NOTES;
+  const share = selected.length / Math.max(1, NOTES.length);
 
   const count = Math.round(base * share);
   return Array.from(

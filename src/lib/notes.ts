@@ -2,17 +2,20 @@
 // forms edit; their cards (see ./cards) are the scheduling unit underneath.
 
 import { ankiFetch } from "./anki-fetch";
+import { deckScope } from "./deck";
 import { findCardIds } from "./cards";
 import type { Note } from "./types";
 
 /** Note ids matching an Anki search query. `deck:"X"` matches descendants,
  * so a deck query already spans its subdecks. */
-export async function findNoteIds(query: string): Promise<number[]> {
+export async function findDeckNoteIds(deckName: string, filter?: string): Promise<number[]> {
+  const scope = await deckScope(deckName, ankiFetch);
+  const query = filter ? `${scope} (${filter})` : scope;
   return ankiFetch<number[]>("findNotes", { query });
 }
 
 /** Full notesInfo rows for `noteIds`. Skips the round trip for an empty list
- * — a common case right after findNoteIds — and just returns []. */
+ * — a common case right after findDeckNoteIds — and just returns []. */
 export async function fetchNotes(noteIds: number[]): Promise<Note[]> {
   if (noteIds.length === 0) return [];
   const rows = await ankiFetch<Note[]>("notesInfo", { notes: noteIds });

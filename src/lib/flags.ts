@@ -5,9 +5,8 @@
 // note's shown flag is the flag of its first flagged card. For the common
 // single-card note this is exactly Anki's per-card behaviour.
 //
-// AnkiConnect has no dedicated flag action and cardsInfo doesn't return the
-// flag, so writing goes through setSpecificValueOfCard (the raw `flags` column,
-// which isn't a guarded key) and reading is inferred from `flag:N` searches.
+// cardsInfo returns flags but renders every card. Bulk reads use flag:N
+// searches to avoid that cost. Writes use setSpecificValueOfCard.
 
 import { ankiMulti } from "./anki-fetch";
 

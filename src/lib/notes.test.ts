@@ -31,3 +31,10 @@ it("keeps the original if a replacement cannot be verified", async () => {
   })).rejects.toThrow(/incomplete/);
   expect(send.mock.calls.map(([action]) => action)).toEqual(["notesInfo", "addNote", "notesInfo"]);
 });
+
+it("scopes operator searches to the literal current deck and its descendants", async () => {
+  const { findDeckNoteIds } = await import("./notes");
+  send.mockResolvedValueOnce({ current: 1, "current::A": 2, other: 3 }).mockResolvedValueOnce([7]);
+  expect(await findDeckNoteIds("current", "tag:a or tag:b")).toEqual([7]);
+  expect(send).toHaveBeenLastCalledWith("findNotes", { query: "(did:1 OR did:2) (tag:a or tag:b)" });
+});

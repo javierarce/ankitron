@@ -12,7 +12,6 @@ import {
   compareDeckPaths,
   deckLeaf,
   deckParent,
-  deckQuery,
   formatDeckPath,
   isCardInDeck,
   joinDeck,
@@ -22,7 +21,7 @@ import {
 import { fetchDeckNames, renameDeck } from "@/lib/decks";
 import { recordDeckRedirect, resolveDeckRedirect } from "@/lib/deck-redirects";
 import { renameDeckPrefs } from "@/lib/deck-prefs";
-import { fetchNotes, findNoteIds } from "@/lib/notes";
+import { fetchNotes, findDeckNoteIds } from "@/lib/notes";
 import { useSync } from "@/lib/sync-context";
 import type { Note, DueCounts } from "@/lib/types";
 
@@ -30,7 +29,7 @@ import type { Note, DueCounts } from "@/lib/types";
 // (spinner-backed) load and the silent post-edit refresh stay in sync.
 async function fetchDeckData(deckName: string) {
   const [noteIds, allDeckNames] = await Promise.all([
-    findNoteIds(deckQuery(deckName)),
+    findDeckNoteIds(deckName),
     fetchDeckNames(),
   ]);
 
@@ -264,6 +263,10 @@ export function DeckDetailPage() {
       await load(false);
     }
   }, [deckName, notes, refreshDueForView, load]);
+
+  const flagsChanged = useCallback(() => {
+    if (liveDeckName.current === deckName) generation.current++;
+  }, [deckName]);
 
   const changedCards = useCallback((moved?: Note[], target?: string) => {
     if (liveDeckName.current !== deckName) return;
@@ -528,6 +531,7 @@ export function DeckDetailPage() {
           subdecks={subdecks}
           scopeRenames={scopeRenames}
           onSuspendChange={changedCards}
+          onFlagsChanged={flagsChanged}
           onCardsMoved={changedCards}
           onChanged={refresh}
           showAddForm={showAddForm}
