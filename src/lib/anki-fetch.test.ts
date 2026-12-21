@@ -349,6 +349,9 @@ describe("fetchAllDueCounts", () => {
     const counts = fetchAllDueCounts(["Default"]);
     if (ids.length) await expect(counts).rejects.toThrow(/Missing deck stats/);
     else await expect(counts).resolves.toEqual({ Default: { new: 0, learn: 0, review: 0 } });
+    expect(JSON.parse(mock.mock.calls[2][1]?.body as string)).toMatchObject({
+      action: "findCards", params: { query: "did:1 -deck:filtered" },
+    });
   });
 
   it("rejects on stats failure", async () => {

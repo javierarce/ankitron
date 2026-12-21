@@ -393,7 +393,8 @@ function demoForecastIds(query: string): number[] | null {
   if (!match) return null;
 
   const dayOffset = Number(match[1]);
-  const deck = query.match(/deck:"([^"]+)"/)?.[1];
+  const deck = query.match(/deck:"((?:\\.|[^"\\])*)"/)?.[1]
+    .replace(/\\([\\"*_])/g, "$1");
   // Day 0 carries the overdue backlog too, so it's the heaviest of the month.
   const base =
     dayOffset <= 0
@@ -563,6 +564,11 @@ async function handleAction(
     }
 
     case "findNotes": {
+      const query = params.query as string;
+      if (/^did:\d+(?: OR did:\d+)*$/.test(query)) {
+        const ids = new Set(query.split(" OR ").map((term) => Number(term.slice(4))));
+        return NOTES.filter((n) => ids.has(deckId(n.deckName))).map((n) => n.noteId);
+      }
       // Evaluate the query so operator searches (tag:, is:, note:, negation, …)
       // actually filter. A plain `deck:"X"` still returns the whole subtree,
       // suspended notes included — the deck detail list marks them, not hides
@@ -601,8 +607,8 @@ async function handleAction(
       // (see demoForecastIds); everything else goes to the query evaluator.
       const forecast = demoForecastIds(query);
       if (forecast) return forecast;
-      if (/^did:\d+$/.test(query)) {
-        const id = Number(query.slice(4));
+      if (/^did:\d+(?: -deck:filtered)?$/.test(query)) {
+        const id = parseInt(query.slice(4), 10);
         return NOTES.filter((n) => deckId(n.deckName) === id).map((n) => cardIdOf(n.noteId));
       }
       return notesMatchingSearch(NOTES, query).map((n) => cardIdOf(n.noteId));

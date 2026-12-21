@@ -73,7 +73,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   const [pageLoads, setPageLoads] = useState(0);
   const [syncedBefore, setSyncedBefore] = useState(readSyncedBefore);
   const inFlight = useRef<Promise<void> | null>(null);
-  const [inline, setInline] = useState(false);
+  const location = useLocation();
+  const [summaryKey, setSummaryKey] = useState<string | null>(null);
+  if (summaryKey !== null && summaryKey !== location.key) setSummaryKey(null);
   // When the last sync attempt finished, successful or not, as the clock reads
   // it — a failed attempt still means we just asked, so a broken connection
   // can't turn every focus event into another doomed request.
@@ -160,9 +162,9 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   // A launch or manual sync may have started before the last grade. In
   // that case run one more sync after it finishes to include the new review.
   const run = useCallback(
-    (options: Parameters<typeof performSync>[0] = {}, afterReview = false) => {
+    (options: Parameters<typeof performSync>[0] = {}, summary: string | null = null) => {
       if (inFlight.current) return;
-      setInline(afterReview);
+      setSummaryKey(summary);
       inFlight.current = performSync(options).finally(() => {
         inFlight.current = null;
       });
@@ -171,10 +173,10 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   );
 
   const syncAfterReview = useCallback((restartAnki = false) => {
-    const start = () => run({ restartAnki }, true);
+    const start = () => run({ restartAnki }, location.key);
     if (inFlight.current) void inFlight.current.then(start);
     else start();
-  }, [run]);
+  }, [run, location.key]);
 
   // Keep the indicator visible long enough to acknowledge manual actions.
   const sync = useCallback(() => void run({ minVisible: true }), [run]);
@@ -205,7 +207,6 @@ export function SyncProvider({ children }: { children: ReactNode }) {
   // sync landing mid-session can reschedule the very cards the session is
   // holding. It doesn't read `refreshedAt` either, and leaving it remounts the
   // pages that do — so an auto-refresh there is all cost and no benefit.
-  const location = useLocation();
   const studying = location.pathname.endsWith("/study");
   const studyingRef = useRef(studying);
   useEffect(() => {
@@ -298,7 +299,7 @@ export function SyncProvider({ children }: { children: ReactNode }) {
     <SyncContext.Provider value={value}>
       {children}
       <SyncIndicator
-        status={studying && inline ? "idle" : status}
+        status={studying && summaryKey === location.key ? "idle" : status}
         failure={failure}
         pageLoading={pageLoading}
         syncedBefore={syncedBefore}

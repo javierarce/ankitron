@@ -61,6 +61,7 @@ function openSession(failure?: string) {
       case "guiReviewActive":
         return !graded;
       case "getReviewsOfCards":
+        if (undone && failure === "undo-unknown") return { 7: [{ id: 101, ease: 1 }] };
         return { 7: graded ? [{ id: 100, ease: 1 }] : [] };
       case "guiDeckReview":
       case "guiStartCardTimer":
@@ -132,7 +133,7 @@ it.each(["guiDeckReview", "guiStartCardTimer", "guiShowAnswer", "guiAnswerCard",
   },
 );
 
-it.each(["undo", "undo-mismatch"])("checks the restored card before revealing (%s)", async (mode) => {
+it.each(["undo", "undo-mismatch", "undo-unknown"])("checks the restored card before revealing (%s)", async (mode) => {
   openSession(mode);
   await screen.findByText("Capital?");
   fireEvent.keyDown(document.body, { key: " " });
@@ -144,6 +145,11 @@ it.each(["undo", "undo-mismatch"])("checks the restored card before revealing (%
   if (mode === "undo") {
     expect(await screen.findByText("Pass")).toBeTruthy();
     expect(screen.getByText("Capital?")).toBeTruthy();
+  } else if (mode === "undo-unknown") {
+    expect(await screen.findByText(/didn’t confirm removal/)).toBeTruthy();
+    expect(screen.queryByText("Reload queue")).toBeNull();
+    expect(screen.queryByText("Next card")).toBeNull();
+    expect(syncCollection).not.toHaveBeenCalled();
   } else {
     expect(await screen.findByText(/didn’t restore the expected card/)).toBeTruthy();
     expect(screen.queryByText("Pass")).toBeNull();

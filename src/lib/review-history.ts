@@ -96,9 +96,9 @@ export async function undoGrade(
   }
   // Even a true response means only that the window was asked to undo.
   await undoReview().catch(() => {});
+  clearStatsCache();
   const restored = await waitForChange(cardId, receipt.reviewId);
   if (restored?.id !== receipt.previous) {
-    throw new Error("Anki didn’t confirm removal of the last grade.");
+    throw new UnconfirmedGradeError("Anki didn’t confirm removal of the last grade. Check the card’s history before starting another session.");
   }
-  clearStatsCache();
 }

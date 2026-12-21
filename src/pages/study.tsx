@@ -279,7 +279,12 @@ function StudyPage() {
         setError("The grade was undone, but Anki couldn’t reveal the restored card.");
       }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Couldn’t verify undo.");
+      if (err instanceof UnconfirmedGradeError) {
+        setCanReload(false);
+        setError(err.message);
+      } else {
+        toast.error(err instanceof Error ? err.message : "Couldn’t verify undo.");
+      }
     } finally {
       setAnswering(false);
       transitioningRef.current = false;

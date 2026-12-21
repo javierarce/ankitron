@@ -334,9 +334,13 @@ export async function fetchAllDueCounts(
   for (const name of deckNames) {
     const id = namesAndIds[name];
     const row = stats[id];
-    if (id === 1 && row === undefined && await fetchNoteCount(name) === 0) {
-      counts[name] = { new: 0, learn: 0, review: 0 };
-      continue;
+    if (id === 1 && row === undefined &&
+        !Object.keys(namesAndIds).some((other) => other.startsWith(name + "::"))) {
+      const cards = await ankiFetch<number[]>("findCards", { query: "did:1 -deck:filtered" });
+      if (Array.isArray(cards) && cards.length === 0) {
+        counts[name] = { new: 0, learn: 0, review: 0 };
+        continue;
+      }
     }
     if (!Number.isSafeInteger(id) || id <= 0 || row?.deck_id !== id) {
       throw new Error(`Missing deck stats for "${name}".`);

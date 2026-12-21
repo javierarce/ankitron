@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { useEffect, useState, type ReactNode } from "react";
 import { render, screen, waitFor, act, cleanup } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, useLocation } from "react-router-dom";
 
 // The provider only syncs inside Tauri (checked via __TAURI_INTERNALS__ at
 // module load). Mark the env as Tauri before the module is imported, and give
@@ -409,6 +409,19 @@ describe("SyncProvider staleness refresh", () => {
     await act(async () => { controls.reject?.("offline"); });
     expect(screen.getByTestId("failure").textContent).toBe("network");
     expect(screen.queryByText("AnkiWeb unreachable")).toBeNull();
+  });
+
+  it("surfaces a delayed failure after continuing to another study route", async () => {
+    renderWithRouter(
+      <SyncProvider><Consumer /><Link to="/decks/B/study">continue</Link></SyncProvider>,
+      "/decks/A/study",
+    );
+    await act(async () => { controls.resolve?.(); });
+    await act(async () => { screen.getByText("note sync").click(); });
+    expect(screen.queryByText("Syncing…")).toBeNull();
+    await act(async () => { screen.getByText("continue").click(); });
+    await act(async () => { controls.reject?.("offline"); });
+    expect(screen.getByText("AnkiWeb unreachable")).toBeTruthy();
   });
 
   it("holds off while a study session is in progress", async () => {

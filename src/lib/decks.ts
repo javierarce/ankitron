@@ -5,7 +5,7 @@
 // real transport and is what pages and components import.
 
 import { ankiFetch } from "./anki-fetch";
-import { deckQuery, isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
+import { isCardInDeck, renameDeck as renameDeckVia, type DeckRename } from "./deck";
 import type { DeckStats } from "./types";
 
 /** Every deck name in the collection (full "::" paths), in Anki's order. */
@@ -24,17 +24,26 @@ export async function createDeck(name: string): Promise<number> {
 
 /** Capture the actual destructive target independently of cached list counts. */
 export async function inspectDeckDeletion(name: string) {
-  const [names, notes] = await Promise.all([
-    ankiFetch<Record<string, number>>("deckNamesAndIds"),
-    ankiFetch<number[]>("findNotes", { query: deckQuery(name) }),
-  ]);
+  const names = await ankiFetch<Record<string, number>>("deckNamesAndIds");
   const decks = Object.entries(names)
     .filter(([path]) => isCardInDeck(path, name))
     .sort(([a], [b]) => a.localeCompare(b));
-  if (!Object.hasOwn(names, name) || decks.some(([, id]) => !Number.isSafeInteger(id) || id <= 0) ||
-      !Array.isArray(notes) || !notes.every((id) => Number.isSafeInteger(id) && id > 0)) {
+  if (!Object.hasOwn(names, name) || decks.some(([, id]) => !Number.isSafeInteger(id) || id <= 0)) {
     throw new Error("Could not verify the deck.");
   }
+  // Anki interprets even quoted "filtered" and "current" as operators.
+  // did: is exact, so explicitly include every descendant. Bound query
+  // depth on large trees and count notes with cards in several decks once.
+  const ids = new Set<number>();
+  for (let i = 0; i < decks.length; i += 100) {
+    const query = decks.slice(i, i + 100).map(([, id]) => `did:${id}`).join(" OR ");
+    const batch = await ankiFetch<number[]>("findNotes", { query });
+    if (!Array.isArray(batch) || !batch.every((id) => Number.isSafeInteger(id) && id > 0)) {
+      throw new Error("Could not verify the deck contents.");
+    }
+    for (const id of batch) ids.add(id);
+  }
+  const notes = [...ids];
   return {
     noteCount: notes.length,
     subdeckCount: decks.length - 1,

@@ -308,6 +308,21 @@ describe("renameDeck", () => {
     expect(deckQuery('Q" "q::A_B*\\C')).toBe(String.raw`deck:"Q\" \"q::A\_B\*\\C"`);
   });
 
+  it.each([{ remaining: [] }, { remaining: [22] }])("rechecks a hidden Default before deletion (%j)", async ({ remaining }) => {
+    const fake = fakeAnki({ decks: ["Default", "Other"], cardsByDeck: { Default: [10] } });
+    let checked = false;
+    const fetch: typeof fake.fetch = async <T,>(action: string, params?: Record<string, unknown>) => {
+      if (checked && action === "getDeckStats") return {} as T;
+      if (checked && action === "findCards") return remaining as T;
+      if (action === "changeDeck") checked = true;
+      return fake.fetch<T>(action, params);
+    };
+    const result = renameDeck("Default", "Moved", fetch);
+    if (remaining.length) await expect(result).rejects.toThrow(/empty/);
+    else await expect(result).resolves.toEqual([{ from: "Default", to: "Moved" }]);
+    expect(fake.calls.some((c) => c.action === "deleteDecks")).toBe(!remaining.length);
+  });
+
   it("uses deck IDs for quoted and wildcard paths and preserves unrelated cards", async () => {
     const { fetch, state, calls } = fakeAnki({
       decks: ["Star*", 'Star*::Q" "q', "Starling"],
@@ -339,7 +354,7 @@ describe("renameDeck", () => {
   it.each(["wrong count", "reused ID", "preset failure", "foreign card", "missing final count"])(
     "never deletes the source after a %s", async (failure) => {
       const { fetch, calls } = fakeAnki({
-        decks: ["Original", "Other"],
+        decks: ["Default", "Original", "Other"],
         cardsByDeck: { Original: [1], Other: [2] },
       });
       let reads = 0;
