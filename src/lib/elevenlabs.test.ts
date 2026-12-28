@@ -7,6 +7,7 @@ import {
   getModelId,
   setLastVoiceId,
   setModelId,
+  speechOptions,
   ttsFilename,
 } from "./elevenlabs";
 
@@ -38,6 +39,8 @@ describe("ttsFilename", () => {
 
   it("changes when any input changes", () => {
     const base = ttsFilename("hello", "voice-1", "model-1");
+    expect(ttsFilename("hello", "voice-1", "model-1", "")).toBe(base);
+    expect(ttsFilename("hello", "voice-1", "model-1", "ca")).not.toBe(base);
     expect(ttsFilename("hello!", "voice-1", "model-1")).not.toBe(base);
     expect(ttsFilename("hello", "voice-2", "model-1")).not.toBe(base);
     expect(ttsFilename("hello", "voice-1", "model-2")).not.toBe(base);
@@ -50,6 +53,33 @@ describe("ttsFilename", () => {
 });
 
 describe("model preference", () => {
+  it("only switches models when needed to enforce the language", () => {
+    for (const { id } of ELEVENLABS_MODELS) {
+      expect(speechOptions(id, "", "hello").modelId).toBe(id);
+      expect(speechOptions(id, "ca", "hello").modelId).toBe("eleven_v3");
+    }
+    expect(speechOptions("eleven_flash_v2_5", "it", "hello").modelId).toBe("eleven_flash_v2_5");
+    expect(speechOptions("eleven_multilingual_v2", "it", "hello").modelId).toBe("eleven_v3");
+  });
+
+  it("keeps long supported selections on Multilingual v2 with auto-detection", () => {
+    const modelId = "eleven_multilingual_v2";
+    expect(speechOptions(modelId, "en", "a".repeat(5000))).toEqual({
+      modelId: "eleven_v3", languageCode: "en", tooLong: false,
+    });
+    for (const size of [5001, 6000, 10000]) {
+      expect(speechOptions(modelId, "en", "a".repeat(size))).toEqual({
+        modelId, languageCode: "", tooLong: false,
+      });
+    }
+  });
+
+  it("flags long Catalan selections instead of using an unsupported model", () => {
+    expect(speechOptions("eleven_multilingual_v2", "ca", "a".repeat(6000))).toEqual({
+      modelId: "eleven_v3", languageCode: "ca", tooLong: true,
+    });
+  });
+
   it("defaults to the first model when unset", () => {
     expect(getModelId()).toBe(DEFAULT_MODEL_ID);
     expect(DEFAULT_MODEL_ID).toBe(ELEVENLABS_MODELS[0].id);

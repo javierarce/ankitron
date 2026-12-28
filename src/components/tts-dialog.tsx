@@ -9,6 +9,7 @@ import {
   getModelId,
   listVoices,
   setLastVoiceId,
+  speechOptions,
   storeGeneratedSpeech,
 } from "@/lib/elevenlabs";
 
@@ -52,14 +53,22 @@ function base64ToObjectUrl(base64: string): string {
 }
 
 export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps) {
-  const modelId = getModelId();
-
   // Seed the picker from the cache so it's usable immediately, then refresh.
   const [voices, setVoices] = useState<ElevenLabsVoice[]>(() =>
     getCachedVoices()
   );
   const [voiceId, setVoiceId] = useState<string>(() =>
     preferredVoice(getCachedVoices(), deckName)
+  );
+
+  const [refreshing, setRefreshing] = useState(true);
+  const voice = voices.find((v) => v.voiceId === voiceId);
+  // Older caches only stored IDs and names. Give the first refresh a
+  // chance to supply the language before spending credits.
+  const awaitingLanguage = refreshing && voice?.languageCode === undefined;
+  const preferredModel = getModelId();
+  const { modelId, languageCode, tooLong } = speechOptions(
+    preferredModel, voice?.languageCode ?? "", text
   );
 
   const [generating, setGenerating] = useState(false);
@@ -71,9 +80,13 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
 
   // The generated clip: base64 to store on Insert, plus an object URL to play.
   // Cleared whenever the voice changes so the preview never lags behind it.
-  const [audio, setAudio] = useState<{ base64: string; url: string } | null>(
-    null
-  );
+  const [audio, setAudio] = useState<{
+    base64: string;
+    url: string;
+    voiceId: string;
+    modelId: string;
+    languageCode: string;
+  } | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   // Refresh the voice list once on open. Falls back to the cached list (already
@@ -99,6 +112,9 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
             e instanceof Error ? e.message : "Could not load voices."
           );
         }
+      })
+      .finally(() => {
+        if (!cancelled) setRefreshing(false);
       });
     return () => {
       cancelled = true;
@@ -142,13 +158,14 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
   }
 
   async function handleGenerate() {
-    if (!voiceId || generating) return;
+    if (!voiceId || generating || tooLong || awaitingLanguage) return;
     setGenerating(true);
     setError(null);
     try {
-      const base64 = await generateSpeech(text, voiceId, modelId);
+      const base64 = await generateSpeech(text, voiceId, modelId, languageCode);
       if (!panelRef.current) return;
-      setAudio({ base64, url: base64ToObjectUrl(base64) });
+      // A background voice refresh can finish while generating.
+      setAudio({ base64, url: base64ToObjectUrl(base64), voiceId, modelId, languageCode });
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not generate audio.");
     } finally {
@@ -168,10 +185,11 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
       const filename = await storeGeneratedSpeech(
         audio.base64,
         text,
-        voiceId,
-        modelId
+        audio.voiceId,
+        audio.modelId,
+        audio.languageCode
       );
-      setLastVoiceId(voiceId);
+      setLastVoiceId(audio.voiceId);
       onInsert(filename);
     } catch (e) {
       setError(
@@ -214,10 +232,11 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
         </p>
       ) : (
         <>
-          <label className="mb-1 block text-xs text-foreground/50">
+          <label htmlFor="tts-voice" className="mb-1 block text-xs text-foreground/50">
             Voice
           </label>
           <select
+            id="tts-voice"
             ref={selectRef}
             value={voiceId}
             onChange={(e) => selectVoice(e.target.value)}
@@ -231,12 +250,21 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
               </option>
             ))}
           </select>
+          {tooLong ? (
+            <p className="mt-1 text-xs text-red-500">
+              Eleven v3 accepts up to 5,000 characters. Select a shorter passage.
+            </p>
+          ) : modelId !== preferredModel && (
+            <p className="mt-1 text-xs text-foreground/60">
+              Using Eleven v3 for this voice’s language.
+            </p>
+          )}
 
           <div className="mt-3 flex items-center gap-2">
             <button
               type="button"
               onClick={handleGenerate}
-              disabled={generating || inserting || !voiceId}
+              disabled={generating || inserting || !voiceId || tooLong || awaitingLanguage}
               className="rounded-lg border border-border px-3 py-1.5 text-sm transition-colors hover:bg-foreground/5 disabled:opacity-50"
             >
               {generating
