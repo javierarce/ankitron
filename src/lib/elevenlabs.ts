@@ -42,6 +42,8 @@ async function invokeTauri<T>(
 export interface ElevenLabsVoice {
   voiceId: string;
   name: string;
+  /** Empty for auto-detection, absent in older caches. */
+  languageCode?: string;
 }
 
 export interface ElevenLabsModel {
@@ -49,11 +51,39 @@ export interface ElevenLabsModel {
   label: string;
 }
 
-/** Models offered in Settings. multilingual_v2 is the default: best quality and
- * it speaks the non-English text that fills language-learning decks. The
- * turbo/flash models trade a little quality for lower latency and cost. */
+const V3_MODEL_ID = "eleven_v3";
+
+// https://elevenlabs.io/docs/overview/models#eleven-v3
+const multilingualLanguages = "en ja zh de hi fr ko pt it es id nl tr fil pl sv bg ro ar cs el fi hr ms sk da ta uk ru".split(" ");
+const v25Languages = [...multilingualLanguages, "hu", "no", "vi"];
+const v3OnlyLanguages = "af hy as ast az be bn bs my yue ca ceb ny et gl ka gu ha he is ga jv kn kk ky lv ln lt lb mk ml mt mi mr mn ne oc or ps fa pa sr sd sl so sw tg te th ur uz cy yo".split(" ");
+const supportedLanguages = new Set([...v25Languages, ...v3OnlyLanguages]);
+
+const V3_LIMIT = 5000;
+
+export function speechOptions(modelId: string, languageCode: string, text: string) {
+  const exceedsV3Limit = text.length > V3_LIMIT && Array.from(text).length > V3_LIMIT;
+  // Multilingual v2 cannot enforce a language, but it can auto-detect
+  // supported languages on selections too long for v3.
+  if (languageCode && modelId === "eleven_multilingual_v2") {
+    if (exceedsV3Limit && multilingualLanguages.includes(languageCode)) {
+      languageCode = "";
+    } else {
+      modelId = V3_MODEL_ID;
+    }
+  } else if (languageCode && !v25Languages.includes(languageCode)) {
+    modelId = V3_MODEL_ID;
+  }
+  return {
+    modelId,
+    languageCode,
+    tooLong: modelId === V3_MODEL_ID && exceedsV3Limit,
+  };
+}
+
 export const ELEVENLABS_MODELS: ElevenLabsModel[] = [
-  { id: "eleven_multilingual_v2", label: "Multilingual v2 (best quality)" },
+  { id: "eleven_multilingual_v2", label: "Multilingual v2 (29 languages)" },
+  { id: V3_MODEL_ID, label: "Eleven v3 (70+ languages)" },
   { id: "eleven_turbo_v2_5", label: "Turbo v2.5 (faster, cheaper)" },
   { id: "eleven_flash_v2_5", label: "Flash v2.5 (fastest, cheapest)" },
 ];
@@ -136,15 +166,48 @@ export async function setApiKey(key: string): Promise<void> {
 // --- Voices & generation ----------------------------------------------------
 
 interface RawVoicesResponse {
-  voices?: { voice_id?: string; name?: string }[];
+  voices?: RawVoice[];
+}
+
+interface RawVoice {
+  voice_id?: string;
+  category?: string;
+  name?: string;
+  labels?: { language?: string };
+  sharing?: { labels?: { language?: string } };
+  verified_languages?: { language?: string }[];
+}
+
+function baseLanguage(value?: string): string {
+  return value?.trim().toLowerCase().split(/[-_]/)[0] ?? "";
+}
+
+function voiceLanguage(voice: RawVoice): string {
+  // Premade voices carry an English label even when used across languages.
+  if (voice.category === "premade") return "";
+
+  // A voice may be verified for multiple models or languages. Only infer
+  // a missing primary label if the distinct languages agree.
+  let code = baseLanguage(voice.labels?.language) || baseLanguage(voice.sharing?.labels?.language);
+  if (!code) {
+    const verified = new Set(
+      voice.verified_languages?.map((v) => baseLanguage(v.language)).filter(Boolean)
+    );
+    if (verified.size === 1) code = [...verified][0];
+  }
+  return supportedLanguages.has(code) ? code : "";
 }
 
 /** Fetch the account's voices and refresh the local cache. */
 export async function listVoices(): Promise<ElevenLabsVoice[]> {
   const raw = await invokeTauri<RawVoicesResponse>("elevenlabs_voices");
   const voices: ElevenLabsVoice[] = (raw.voices ?? [])
-    .filter((v): v is { voice_id: string; name?: string } => !!v.voice_id)
-    .map((v) => ({ voiceId: v.voice_id, name: v.name ?? v.voice_id }));
+    .filter((v): v is RawVoice & { voice_id: string } => !!v.voice_id)
+    .map((v) => ({
+      voiceId: v.voice_id,
+      name: v.name ?? v.voice_id,
+      languageCode: voiceLanguage(v),
+    }));
   setCachedVoices(voices);
   return voices;
 }
@@ -153,24 +216,27 @@ export async function listVoices(): Promise<ElevenLabsVoice[]> {
 export function generateSpeech(
   text: string,
   voiceId: string,
-  modelId: string
+  modelId: string,
+  languageCode?: string
 ): Promise<string> {
   return invokeTauri<string>("elevenlabs_tts", {
     text,
     voiceId,
     modelId,
+    languageCode: languageCode || null,
   });
 }
 
-/** Stable, content-derived basename so regenerating the same text+voice+model
+/** Stable, content-derived basename so regenerating the same text+voice+model+language
  * reuses the stored file instead of accumulating duplicates in Anki's media
  * folder (paired with storeMediaFile's deleteExisting:false). djb2 hash. */
 export function ttsFilename(
   text: string,
   voiceId: string,
-  modelId: string
+  modelId: string,
+  languageCode?: string
 ): string {
-  const seed = `${text} ${voiceId} ${modelId}`;
+  const seed = `${text} ${voiceId} ${modelId}` + (languageCode ? ` ${languageCode}` : "");
   let hash = 5381;
   for (let i = 0; i < seed.length; i++) {
     hash = ((hash << 5) + hash + seed.charCodeAt(i)) | 0;
@@ -187,7 +253,8 @@ export async function storeGeneratedSpeech(
   base64: string,
   text: string,
   voiceId: string,
-  modelId: string
+  modelId: string,
+  languageCode?: string
 ): Promise<string> {
-  return storeAudioBytes(base64, ttsFilename(text, voiceId, modelId));
+  return storeAudioBytes(base64, ttsFilename(text, voiceId, modelId, languageCode));
 }

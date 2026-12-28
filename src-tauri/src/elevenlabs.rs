@@ -168,15 +168,20 @@ pub async fn elevenlabs_tts(
     text: String,
     voice_id: String,
     model_id: String,
+    language_code: Option<String>,
 ) -> Result<String, ApiError> {
     let key = require_key()?;
     let client = reqwest::Client::new();
+    let mut body = serde_json::json!({ "text": text, "model_id": model_id });
+    if let Some(code) = language_code {
+        body["language_code"] = code.into();
+    }
     let resp = client
         .post(format!("{TTS_URL}/{voice_id}"))
         .header("xi-api-key", key)
         .header("accept", "audio/mpeg")
         .query(&[("output_format", "mp3_44100_128")])
-        .json(&serde_json::json!({ "text": text, "model_id": model_id }))
+        .json(&body)
         .send()
         .await
         .map_err(|e| format!("ElevenLabs request failed: {e}"))?;
