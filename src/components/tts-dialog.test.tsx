@@ -57,6 +57,16 @@ it("derives the language from the selected voice without a language picker", asy
 
   const voice = await screen.findByLabelText("Voice");
   expect(screen.getAllByRole("combobox")).toHaveLength(1);
+  const groups = screen.getAllByRole("group");
+  expect(groups.map((group) => group.getAttribute("label"))).toEqual([
+    "Catalan", "Italian", "Auto-detect",
+  ]);
+  const names = groups.map((group) =>
+    Array.from(group.children, (option) => option.textContent)
+  );
+  expect(names).toEqual([
+    ["Laia", "single"], ["shared"], ["multi", "Roger", "unsupported"],
+  ]);
   expect(getCachedVoices().map((v) => v.languageCode)).toEqual([
     "", "ca", "", "ca", "it", "",
   ]);
@@ -67,6 +77,7 @@ it("derives the language from the selected voice without a language picker", asy
   });
 
   await user.selectOptions(voice, "Laia");
+  expect(screen.queryByText(/Using Eleven v3/)).toBeNull();
   expect(screen.queryByText(/Play/)).toBeNull();
   await user.click(screen.getByText("Generate"));
   await screen.findByText(/Play/);
