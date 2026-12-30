@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import { VoiceOptions } from "./voice-options";
 import {
   countDecksSharingOptions,
   getDeckAudioFlag,
@@ -118,11 +119,7 @@ function DeckPreferences({ deckName }: DeckSettingsProps) {
             className="w-full rounded-md border border-border bg-background px-2 py-1.5 text-sm focus:border-foreground/30 focus:outline-none"
           >
             <option value="">Last voice used</option>
-            {voices.map((v) => (
-              <option key={v.voiceId} value={v.voiceId}>
-                {v.name}
-              </option>
-            ))}
+            <VoiceOptions voices={voices} />
           </select>
         </div>
       )}

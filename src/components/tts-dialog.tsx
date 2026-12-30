@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { VoiceOptions } from "./voice-options";
 import { ModalDialog } from "./modal-dialog";
 import { getDeckPrefs } from "@/lib/deck-prefs";
 import {
@@ -29,7 +30,7 @@ interface TtsDialogProps {
 
 /**
  * Which voice to preselect: the deck's own first, then the last one used
- * anywhere, then the top of the list. Each candidate is only taken if it's
+ * anywhere, then the first voice returned. Each candidate is only taken if it's
  * actually in `list` — a voice since deleted at ElevenLabs would otherwise
  * leave the picker showing an option that isn't there.
  */
@@ -66,9 +67,8 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
   // Older caches only stored IDs and names. Give the first refresh a
   // chance to supply the language before spending credits.
   const awaitingLanguage = refreshing && voice?.languageCode === undefined;
-  const preferredModel = getModelId();
   const { modelId, languageCode, tooLong } = speechOptions(
-    preferredModel, voice?.languageCode ?? "", text
+    getModelId(), voice?.languageCode ?? "", text
   );
 
   const [generating, setGenerating] = useState(false);
@@ -244,19 +244,11 @@ export function TtsDialog({ text, deckName, onInsert, onClose }: TtsDialogProps)
             autoFocus
             className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm focus:border-foreground/40 focus:outline-none disabled:opacity-60"
           >
-            {voices.map((v) => (
-              <option key={v.voiceId} value={v.voiceId}>
-                {v.name}
-              </option>
-            ))}
+            <VoiceOptions voices={voices} />
           </select>
-          {tooLong ? (
+          {tooLong && (
             <p className="mt-1 text-xs text-red-500">
               Eleven v3 accepts up to 5,000 characters. Select a shorter passage.
-            </p>
-          ) : modelId !== preferredModel && (
-            <p className="mt-1 text-xs text-foreground/60">
-              Using Eleven v3 for this voice’s language.
             </p>
           )}
 
